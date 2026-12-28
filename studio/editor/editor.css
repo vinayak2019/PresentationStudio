@@ -16,3 +16,12 @@
 @media(max-width:570px){.main{grid-template-columns:90px minmax(0,1fr);height:460px}.commandbar .divider,.save-status{display:none}.commandbar .quiet{padding:5px}.commandbar .primary{padding:7px}.statusbar{padding:6px;gap:3px}.statusbar input[type=range]{width:52px}.pages{padding:2px 5px}.page{padding:4px}.page-actions{padding:5px}.page-actions button{padding:4px}.stagewrap{padding:12px}.workhead{height:30px;padding:0 6px}.left-head{padding:0 6px}}
 
 .project-name{max-width:270px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;font-weight:650;color:#49415e}.leaving .commandbar button{pointer-events:none;opacity:.6}@media(max-width:900px){.project-name{max-width:150px}}@media(max-width:650px){.project-name{max-width:70px}#signoutBtn{font-size:10px}#projectsBtn{font-size:10px}}
+
+/* Full-screen working mode: retain the ribbon, navigator, active canvas and status bar. */
+.studio.edit-expanded,.studio:fullscreen{width:100%;height:100vh;height:100dvh;max-width:none;border:0;border-radius:0;display:flex;flex-direction:column;background:#f6f5f9;overflow:hidden}
+.studio.edit-expanded .main,.studio:fullscreen .main{flex:1 1 0;min-height:0;height:auto}
+.studio.edit-expanded>.commandbar,.studio.edit-expanded>.tabs,.studio.edit-expanded>.ribbon,.studio.edit-expanded>.statusbar{flex:none}
+.fullscreen-icon{font-size:17px;line-height:1;vertical-align:-1px}
+.fullscreen-toggle[aria-pressed=true]{background:#e8e1f7;color:var(--accent-dark)}
+@media(max-width:750px){.commandbar{flex-wrap:wrap}.fullscreen-toggle{white-space:nowrap}.project-name{flex:1 1 70px}.commandbar>.spacer{min-width:0}.statusbar .hint{display:none}}
+@media(max-height:450px){.studio.edit-expanded .ribbon-panel{height:84px}.studio.edit-expanded .tile{height:51px}.studio.edit-expanded .workhead{height:25px}.studio.edit-expanded .stagewrap{padding:8px}}

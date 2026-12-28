@@ -145,3 +145,11 @@ The editor now uses a two-column workspace: slide thumbnails and a broad editing
 - Database configuration and academic-integrity settings are unchanged. Existing certified PDFs remain immutable.
 
 Validation: the Python test suite includes shape text, readable native-word checks, sanitization of formatting, PDF/PPTX round trips, and older document compatibility. Local Chromium browser testing exercised typing inside text boxes and shapes, continued typing after auto-save, font formatting, growth/resize/move, clipboard blocking, and certification. The resulting PDF was checked to include the complete test text. Live Neon/Community Cloud deployment is not performed by this package.
+
+## Version 4 — full-screen editing
+
+Click **Full screen** in the editor command bar to expand the working area while keeping the ribbon, slide navigator, direct editing, and zoom controls. Click **Exit full screen** or press Esc to return to the normal app. This is separate from **Present**, the read-only slideshow. You can also start and exit the slideshow while editing in full screen. The canvas automatically refits when Fit zoom is active; manual zoom is preserved. Full-screen mode does not change the project, save status, or integrity rules. Navigating to the scientific builder, review, or projects exits this view as the draft is saved.
+
+The browser Fullscreen API is used when permitted; in embedded situations with a same-origin Streamlit iframe, the editor can instead maximize within the browser window. Browser controls remain visible in this fallback. If both are blocked by the browser/embedding policy, the editor reports that full screen is unavailable. No database migration or new dependencies are needed.
+
+Validation: all 14 existing Python tests passed. Local Chromium tests exercised both the Fullscreen API and same-origin iframe fallback, including editing, formatting, navigating slides, toggling presentation mode, leaving full screen, and saving. A local Streamlit demo test also passed full-screen editing, autosave, exit and Review & submit.

@@ -19,6 +19,7 @@ const labels={text:"Text box",shape:"Shape",image:"Image",chart:"Data plot",tabl
 let doc=null,project=null,dims=null,page=0,selected=null,base=0,dirty=false,blocked=0,pending=null,requested=null;
 let history=[],future=[],timer=null,toastTimer=null,thumbTimer=null,scale=1,zoomMode="fit",zoomValue=1,activeTab="home",presentPage=0;
 let editSession={id:null,lastAt:0},caret=null,typingComposing=false,leaving=false;
+let editScreen="normal",frameRestore=null,fullscreenBusy=false;
 const current=()=>doc?.pages[page];
 const item=()=>current()?.items.find(e=>e.id===selected);
 const usable=()=>dims.h-footer();
@@ -37,7 +38,7 @@ function flush(action){
   if(pending){if(["review","save","builder","home","logout"].includes(action))requested=action;return}
   if(action==="autosave"&&!dirty&&!blocked)return;
   const nonce=id(),report=blocked;pending={nonce,action,report};blocked=0;dirty=false;$("status").textContent="Saving…";
-  if(["review","builder","home","logout"].includes(action)){leaving=true;$("studio").classList.add("leaving");document.activeElement?.blur()}
+  if(["review","builder","home","logout"].includes(action)){if(editScreen!=="normal")exitEditFullscreen();leaving=true;$("studio").classList.add("leaving");document.activeElement?.blur()}
   send("streamlit:setComponentValue",{dataType:"json",value:{project_id:project,base_version:base,nonce,action,blocked:report,page_id:current().id,selected_id:selected,doc:plainDoc()}});
 }
 function onAck(a){
@@ -48,7 +49,7 @@ function onAck(a){
   if(requested&&!leaving){const action=requested;requested=null;flush(action)}
   else if((dirty||blocked)&&!leaving){clearTimeout(timer);timer=setTimeout(()=>flush("autosave"),500)}
 }
-function updateFrameHeight(){send("streamlit:setFrameHeight",{height:Math.ceil(document.body.scrollHeight)+2})}
+function updateFrameHeight(){if(editScreen!=="normal"||document.fullscreenElement)return;send("streamlit:setFrameHeight",{height:Math.ceil(document.body.scrollHeight)+2})}
 window.addEventListener("message",ev=>{
   if(ev.source!==window.parent||ev.data?.type!=="streamlit:render")return;
   const a=ev.data.args;if(!a)return;
@@ -413,6 +414,7 @@ document.addEventListener("keydown",ev=>{
     else if(ev.key==="ArrowLeft"){ev.preventDefault();goPresent(-1)}
     else if(ev.key==="Escape")exitPresent();return;
   }
+  if(ev.key==="Escape"&&editScreen==="maximized"){ev.preventDefault();exitEditFullscreen();return}
   if(mod&&key==="s"){ev.preventDefault();flush("save");return}
   if(mod&&(key==="z"||key==="y")){ev.preventDefault();restore(key==="y"||ev.shiftKey);return}
   if(mod&&isText(item())&&["b","i","u"].includes(key)){ev.preventDefault();textCommand(e=>{const k={b:"bold",i:"italic",u:"underline"}[key];e[k]=!e[k]});return}
@@ -424,14 +426,62 @@ document.addEventListener("keydown",ev=>{
     ev.preventDefault();const step=ev.shiftKey?10:1;modify(e=>{if(ev.key==="ArrowLeft")e.x-=step;if(ev.key==="ArrowRight")e.x+=step;if(ev.key==="ArrowUp")e.y-=step;if(ev.key==="ArrowDown")e.y+=step});
   }
 });
+// Full-screen editor is independent of presentation mode. Native fullscreen is preferred.
+// A same-origin Streamlit component can maximize its iframe when browser policy denies it.
+function setEditScreen(mode){
+  editScreen=mode;const expanded=mode!=="normal",button=$("fullscreenBtn");
+  $("studio").classList.toggle("edit-expanded",expanded);
+  button.setAttribute("aria-pressed",String(expanded));
+  button.setAttribute("aria-label",expanded?"Exit full-screen editing":"Enter full-screen editing");
+  button.title=expanded?"Exit full-screen editing (Esc)":"Full-screen editing";
+  $("fullscreenLabel").textContent=expanded?"Exit full screen":"Full screen";
+  requestAnimationFrame(()=>{fit();updateFrameHeight();if($("presentOverlay").classList.contains("on"))renderPresent()});
+}
+function maximizeFrame(){
+  try{
+    const frame=window.frameElement;
+    if(!frame||frame.tagName!=="IFRAME")return false;
+    const props={position:"fixed",inset:"0",width:"100vw",height:"100vh","max-width":"none","max-height":"none",margin:"0",border:"0","z-index":"2147483647",background:"#f6f5f9"};
+    const previous=Object.keys(props).map(k=>[k,frame.style.getPropertyValue(k),frame.style.getPropertyPriority(k)]);
+    frameRestore=()=>{for(const [k,v,priority] of previous){if(v)frame.style.setProperty(k,v,priority);else frame.style.removeProperty(k)}};
+    for(const [k,v] of Object.entries(props))frame.style.setProperty(k,v,"important");
+    setEditScreen("maximized");return true;
+  }catch{if(frameRestore)frameRestore();frameRestore=null;return false}
+}
+async function enterEditFullscreen(){
+  if(!doc||leaving||fullscreenBusy||editScreen!=="normal")return;
+  fullscreenBusy=true;
+  try{
+    const studio=$("studio");
+    if(typeof studio.requestFullscreen==="function"&&document.fullscreenEnabled!==false){
+      try{await studio.requestFullscreen();if(document.fullscreenElement===studio){setEditScreen("native");return}}catch{/* browser or iframe policy may prohibit native fullscreen */}
+    }
+    if(!maximizeFrame())toast("Full screen is unavailable in this browser. Use your browser’s full-screen control instead.");
+  }finally{fullscreenBusy=false}
+}
+function exitEditFullscreen(){
+  if(editScreen==="maximized"){if(frameRestore)frameRestore();frameRestore=null;setEditScreen("normal")}
+  else if(document.fullscreenElement===$("studio")){document.exitFullscreen().catch(()=>toast("Use Esc to exit full screen."))}
+  else setEditScreen("normal");
+}
+$("fullscreenBtn").onclick=()=>{if(editScreen==="normal")enterEditFullscreen();else exitEditFullscreen()};
+document.addEventListener("fullscreenchange",()=>{
+  if(document.fullscreenElement===$("studio")){setEditScreen("native");return}
+  if(editScreen==="native"){setEditScreen("normal");if($("presentOverlay").classList.contains("on"))exitPresent();return}
+  // Escape from a standalone full-screen slideshow should close the slideshow, not leave an overlay.
+  if(!document.fullscreenElement&&$("presentOverlay").classList.contains("on")&&editScreen==="normal")exitPresent();
+});
+window.addEventListener("resize",()=>{fit();if($("presentOverlay").classList.contains("on"))renderPresent()});
+window.addEventListener("pagehide",()=>{if(frameRestore){frameRestore();frameRestore=null}});
+
 function renderPresent(){
   const overlay=$("presentOverlay");makeCanvas($("presentCanvas"),doc.pages[presentPage],false);const r=overlay.getBoundingClientRect(),z=Math.min((r.width-24)/dims.w,(r.height-70)/dims.h);
   $("presentScaled").style.width=dims.w*z+"px";$("presentScaled").style.height=dims.h*z+"px";$("presentCanvas").style.transform="scale("+z+")";
   $("presentNum").textContent=(presentPage+1)+" / "+doc.pages.length;$("prevPresent").disabled=presentPage===0;$("nextPresent").disabled=presentPage===doc.pages.length-1;
 }
 function goPresent(direction){presentPage=clamp(presentPage+direction,0,doc.pages.length-1);renderPresent()}
-$("presentBtn").onclick=()=>{if(!doc)return;document.activeElement?.blur();presentPage=page;$("presentOverlay").classList.add("on");$("presentOverlay").setAttribute("aria-hidden","false");renderPresent();try{$("presentOverlay").requestFullscreen?.().then(renderPresent).catch(()=>{})}catch{}};
-function exitPresent(){$("presentOverlay").classList.remove("on");$("presentOverlay").setAttribute("aria-hidden","true");if(document.fullscreenElement)document.exitFullscreen?.().catch(()=>{})}
+$("presentBtn").onclick=()=>{if(!doc)return;document.activeElement?.blur();presentPage=page;$("presentOverlay").classList.add("on");$("presentOverlay").setAttribute("aria-hidden","false");renderPresent();if(editScreen!=="normal")return;try{$("presentOverlay").requestFullscreen?.().then(renderPresent).catch(()=>{})}catch{}};
+function exitPresent(){$("presentOverlay").classList.remove("on");$("presentOverlay").setAttribute("aria-hidden","true");if(document.fullscreenElement===$("presentOverlay"))document.exitFullscreen?.().catch(()=>{})}
 $("prevPresent").onclick=()=>goPresent(-1);$("nextPresent").onclick=()=>goPresent(1);$("closePresent").onclick=exitPresent;
 new ResizeObserver(()=>{fit();if($("presentOverlay").classList.contains("on"))renderPresent()}).observe($("stagewrap"));
 new ResizeObserver(()=>{if(doc)scheduleThumb();updateFrameHeight()}).observe($("studio"));

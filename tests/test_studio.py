@@ -11,9 +11,10 @@ class StudioTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.store=Store(demo_path=str(Path(self.tmp.name)/"test.sqlite"))
-        self.store.init(); self.code=self.store.create_student("Student A","CHEM 121")
-        self.sid=self.store.student_by_code(self.code)["id"]
-        self.other=self.store.student_by_code(self.store.create_student("Student B","CHEM 121"))["id"]
+        self.store.init(); self.code=self.store.create_invite("CHEM 121")
+        self.account=self.store.register("Student A","a@example.edu","A student passphrase",self.code)
+        self.sid=self.account["sid"]
+        self.other=self.store.register("Student B","b@example.edu","B student passphrase",self.code)["sid"]
     def tearDown(self): self.tmp.cleanup()
     def test_student_isolation(self):
         pid=self.store.new_project(self.sid,"Poster",new_document(next(iter(PRESETS)),"Poster"))
@@ -21,10 +22,13 @@ class StudioTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.store.save(pid,self.other,0,new_document(next(iter(PRESETS)),"Poster"))
         with self.assertRaises(ValueError): self.store.submit(pid,self.other,0,"https://studio.example",render_pdf)
         self.assertFalse(self.store.projects(self.other))
-    def test_code_reset(self):
-        reset=self.store.reset_code(self.sid)
-        self.assertIsNone(self.store.student_by_code(self.code))
-        self.assertEqual(self.store.student_by_code(reset)["id"],self.sid)
+    def test_password_reset(self):
+        reset=self.store.issue_password_reset(self.account["id"])
+        self.store.reset_password("a@example.edu",reset,"New student passphrase")
+        self.assertIsNone(self.store.authenticate("a@example.edu","A student passphrase"))
+        self.assertEqual(self.store.authenticate("a@example.edu","New student passphrase")["id"],self.account["id"])
+        self.assertIsNone(self.store.account_session(self.account["id"],0))
+        with self.assertRaises(ValueError):self.store.reset_password("a@example.edu",reset,"Second new passphrase")
     def test_all_sizes_and_certification(self):
         for preset,(w,h,iw,ih,kind) in PRESETS.items():
             with self.subTest(preset=preset):

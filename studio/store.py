@@ -1,10 +1,31 @@
 """Persistence for Neon PostgreSQL or explicit SQLite demo. No implicit fallback."""
-import contextlib, datetime as dt, json, secrets, sqlite3, hmac
+import contextlib, datetime as dt, json, secrets, sqlite3, hmac, hashlib, re, time
 from .model import uid, canonical, digest, validate, stats
 from .integrity import policy,policy_sha,evaluate
 
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 def code_hash(code): return digest(code.strip().encode())
+PASSWORD_ITERATIONS=600_000
+DUMMY_PASSWORD_HASH="pbkdf2-sha256$600000$"+"00"*16+"$"+"00"*32
+def normalize_email(email):
+    value=email.strip().lower() if isinstance(email,str) else ""
+    if len(value)>254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+",value):
+        raise ValueError("Enter a valid email address.")
+    return value
+def password_hash(password):
+    if not isinstance(password,str) or not 12<=len(password)<=128:
+        raise ValueError("Choose a password of 12–128 characters.")
+    salt=secrets.token_bytes(16)
+    raw=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,PASSWORD_ITERATIONS)
+    return f"pbkdf2-sha256${PASSWORD_ITERATIONS}${salt.hex()}${raw.hex()}"
+def password_matches(password,stored):
+    try:
+        alg,iterations,salt,expected=stored.split("$")
+        if alg!="pbkdf2-sha256" or not 100_000<=int(iterations)<=2_000_000:return False
+        actual=hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),int(iterations))
+        return hmac.compare_digest(actual,bytes.fromhex(expected))
+    except (TypeError,ValueError,AttributeError):return False
+
 
 class Store:
     def __init__(self,url="",demo_path=None):
@@ -30,6 +51,9 @@ class Store:
         with self.conn() as c:
             for q in [
                 "CREATE TABLE IF NOT EXISTS ps_students (id TEXT PRIMARY KEY, name TEXT NOT NULL, course TEXT NOT NULL, code_hash TEXT UNIQUE NOT NULL, active INTEGER NOT NULL DEFAULT 1, created TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS ps_accounts (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password_hash TEXT NOT NULL, auth_version INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, locked_until BIGINT NOT NULL DEFAULT 0, reset_hash TEXT, reset_until BIGINT NOT NULL DEFAULT 0, created TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS ps_course_invites (course TEXT PRIMARY KEY, code_hash TEXT UNIQUE NOT NULL, active INTEGER NOT NULL DEFAULT 1, created TEXT NOT NULL, updated TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS ps_enrollments (account_id TEXT NOT NULL REFERENCES ps_accounts(id), course TEXT NOT NULL REFERENCES ps_course_invites(course), student_id TEXT UNIQUE NOT NULL REFERENCES ps_students(id), PRIMARY KEY(account_id,course))",
                 "CREATE TABLE IF NOT EXISTS ps_projects (id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES ps_students(id), title TEXT NOT NULL, doc TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS ps_events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES ps_projects(id), ts TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL)",
                 f"CREATE TABLE IF NOT EXISTS ps_submissions (token TEXT PRIMARY KEY, project_id TEXT UNIQUE NOT NULL REFERENCES ps_projects(id), name TEXT NOT NULL, course TEXT NOT NULL, title TEXT NOT NULL, doc TEXT NOT NULL, version INTEGER NOT NULL, submitted TEXT NOT NULL, pdf {blob} NOT NULL, pdf_sha TEXT NOT NULL, doc_sha TEXT NOT NULL)",
@@ -64,26 +88,112 @@ class Store:
         row=dict(self.sql(c,q,(pid,)).fetchone());row["rules"]=policy(json.loads(row["rules"]));return row
     def project_assignment(self,pid):
         with self.conn() as c:return self.assignment_for(c,pid)
-    def create_student(self,name,course):
-        sid=uid(); code="PS-"+secrets.token_urlsafe(21)
+    # New authentication: one account per email, one enrollment per account/course.
+    def _write_lock(self,c):
+        if self.demo_path:self.sql(c,"BEGIN IMMEDIATE")
+        return "" if self.demo_path else " FOR UPDATE"
+    def _enrollment_invite(self,c,code,lock=""):
+        if not isinstance(code,str) or not 5<=len(code.strip())<=100:
+            raise ValueError("Invalid or closed enrollment code.")
+        row=self.sql(c,"SELECT course,active FROM ps_course_invites WHERE code_hash=?"+lock,(code_hash(code),)).fetchone()
+        if not row or not row["active"]:raise ValueError("Invalid or closed enrollment code.")
+        return row["course"]
+    def create_invite(self,course):
+        course=course.strip()
+        if not course or len(course)>120:raise ValueError("Enter a course or section name (up to 120 characters).")
+        code="JOIN-"+secrets.token_urlsafe(18)
         with self.conn() as c:
-            self.sql(c,"INSERT INTO ps_students (id,name,course,code_hash,created) VALUES (?,?,?,?,?)",(sid,name.strip()[:120],course.strip()[:120],code_hash(code),now()))
+            result=self.sql(c,"INSERT INTO ps_course_invites (course,code_hash,active,created,updated) VALUES (?,?,?,?,?) ON CONFLICT(course) DO NOTHING",(course,code_hash(code),1,now(),now()))
+            if result.rowcount!=1:raise ValueError("An enrollment code already exists for this course. Use its management controls.")
         return code
-    def reset_code(self,sid):
-        code="PS-"+secrets.token_urlsafe(21)
-        with self.conn() as c: self.sql(c,"UPDATE ps_students SET code_hash=? WHERE id=?",(code_hash(code),sid))
-        return code
-    def student_by_code(self,code):
-        if not code or len(code)>150: return None
+    def invites(self):
         with self.conn() as c:
-            r=self.sql(c,"SELECT id,name,course,active FROM ps_students WHERE code_hash=? AND active=1",(code_hash(code),)).fetchone()
-            return dict(r) if r else None
+            return [dict(r) for r in self.sql(c,"SELECT i.course,i.active,i.created,i.updated,(SELECT COUNT(*) FROM ps_students s JOIN ps_enrollments e ON e.student_id=s.id WHERE s.course=i.course) AS enrolled FROM ps_course_invites i ORDER BY i.course").fetchall()]
+    def set_invite_active(self,course,active):
+        with self.conn() as c:
+            if self.sql(c,"UPDATE ps_course_invites SET active=?,updated=? WHERE course=?",(int(bool(active)),now(),course)).rowcount!=1:raise ValueError("Course not found.")
+    def rotate_invite(self,course):
+        code="JOIN-"+secrets.token_urlsafe(18)
+        with self.conn() as c:
+            if self.sql(c,"UPDATE ps_course_invites SET code_hash=?,updated=? WHERE course=?",(code_hash(code),now(),course)).rowcount!=1:raise ValueError("Course not found.")
+        return code
+    def _add_enrollment(self,c,aid,name,course):
+        if self.sql(c,"SELECT student_id FROM ps_enrollments WHERE account_id=? AND course=?",(aid,course)).fetchone():
+            raise ValueError("This account already has an enrollment in that course. Contact the instructor if access is disabled.")
+        sid=uid()
+        # The original ps_students table identifies a course-specific project owner.
+        # Its obsolete non-null code_hash column receives an unusable random value.
+        self.sql(c,"INSERT INTO ps_students (id,name,course,code_hash,created) VALUES (?,?,?,?,?)",(sid,name,course,digest(secrets.token_bytes(32)),now()))
+        self.sql(c,"INSERT INTO ps_enrollments (account_id,course,student_id) VALUES (?,?,?)",(aid,course,sid))
+        return sid
+    def register(self,name,email,password,code):
+        name=name.strip()
+        if not name or len(name)>120:raise ValueError("Enter your name (up to 120 characters).")
+        email=normalize_email(email);encoded=password_hash(password);aid=uid()
+        with self.conn() as c:
+            lock=self._write_lock(c)
+            course=self._enrollment_invite(c,code,lock)
+            result=self.sql(c,"INSERT INTO ps_accounts (id,email,name,password_hash,created) VALUES (?,?,?,?,?) ON CONFLICT(email) DO NOTHING",(aid,email,name,encoded,now()))
+            if result.rowcount!=1:raise ValueError("An account with that email already exists. Sign in or reset your password.")
+            sid=self._add_enrollment(c,aid,name,course)
+        return {"id":aid,"name":name,"email":email,"auth_version":0,"sid":sid}
+    def authenticate(self,email,password):
+        try:email=normalize_email(email)
+        except ValueError:return None
+        if not isinstance(password,str) or not 1<=len(password)<=128:return None
+        with self.conn() as c:
+            lock=self._write_lock(c)
+            row=self.sql(c,"SELECT * FROM ps_accounts WHERE email=?"+lock,(email,)).fetchone()
+            t=int(time.time())
+            if row is None:
+                password_matches(password,DUMMY_PASSWORD_HASH)
+                return None
+            if row["locked_until"]>t:return None
+            if not password_matches(password,row["password_hash"]):
+                failures=(0 if row["locked_until"] else row["failures"])+1
+                self.sql(c,"UPDATE ps_accounts SET failures=?,locked_until=? WHERE id=?",(failures,t+120 if failures>=8 else 0,row["id"]))
+                return None
+            self.sql(c,"UPDATE ps_accounts SET failures=0,locked_until=0 WHERE id=?",(row["id"],))
+            return {k:row[k] for k in ("id","name","email","auth_version")}
+    def account_session(self,aid,version):
+        if not aid or version is None:return None
+        with self.conn() as c:
+            row=self.sql(c,"SELECT id,name,email,auth_version FROM ps_accounts WHERE id=? AND auth_version=?",(aid,version)).fetchone()
+            return dict(row) if row else None
+    def account_students(self,aid):
+        with self.conn() as c:
+            return [dict(r) for r in self.sql(c,"SELECT s.id,s.name,s.course,s.active,s.created FROM ps_students s JOIN ps_enrollments e ON e.student_id=s.id WHERE e.account_id=? ORDER BY s.course",(aid,)).fetchall()]
+    def join_course(self,aid,version,code):
+        with self.conn() as c:
+            lock=self._write_lock(c)
+            acct=self.sql(c,"SELECT id,name FROM ps_accounts WHERE id=? AND auth_version=?"+lock,(aid,version)).fetchone()
+            if not acct:raise ValueError("Sign in again.")
+            course=self._enrollment_invite(c,code,lock)
+            return self._add_enrollment(c,aid,acct["name"],course)
+    def issue_password_reset(self,aid):
+        code="RESET-"+secrets.token_urlsafe(24)
+        with self.conn() as c:
+            if self.sql(c,"UPDATE ps_accounts SET reset_hash=?,reset_until=? WHERE id=?",(code_hash(code),int(time.time())+86400,aid)).rowcount!=1:raise ValueError("Account not found.")
+        return code
+    def reset_password(self,email,code,new_password):
+        email=normalize_email(email)
+        if not isinstance(code,str) or not 5<=len(code.strip())<=100:raise ValueError("Invalid or expired reset code.")
+        encoded=password_hash(new_password)
+        with self.conn() as c:
+            lock=self._write_lock(c)
+            row=self.sql(c,"SELECT id,reset_hash,reset_until FROM ps_accounts WHERE email=?"+lock,(email,)).fetchone()
+            if not row or not row["reset_hash"] or row["reset_until"]<int(time.time()) or not hmac.compare_digest(row["reset_hash"],code_hash(code)):
+                raise ValueError("Invalid or expired reset code.")
+            self.sql(c,"UPDATE ps_accounts SET password_hash=?,reset_hash=NULL,reset_until=0,auth_version=auth_version+1,failures=0,locked_until=0 WHERE id=?",(encoded,row["id"]))
+    def set_student_active(self,sid,active):
+        with self.conn() as c:
+            if self.sql(c,"UPDATE ps_students SET active=? WHERE id=? AND id IN (SELECT student_id FROM ps_enrollments)",(int(bool(active)),sid)).rowcount!=1:raise ValueError("Enrollment not found.")
     def student(self,sid):
         with self.conn() as c:
-            r=self.sql(c,"SELECT id,name,course,active FROM ps_students WHERE id=?",(sid,)).fetchone()
+            r=self.sql(c,"SELECT s.id,s.name,s.course,s.active FROM ps_students s JOIN ps_enrollments e ON e.student_id=s.id WHERE s.id=?",(sid,)).fetchone()
             return dict(r) if r else None
     def students(self):
-        with self.conn() as c: return [dict(r) for r in self.sql(c,"SELECT id,name,course,active,created FROM ps_students ORDER BY name").fetchall()]
+        with self.conn() as c:return [dict(r) for r in self.sql(c,"SELECT s.id,s.name,s.course,s.active,s.created,a.id AS account_id,a.email FROM ps_students s JOIN ps_enrollments e ON e.student_id=s.id JOIN ps_accounts a ON a.id=e.account_id ORDER BY s.course,s.name").fetchall()]
     def new_project(self,sid,title,doc,assignment_id="default"):
         pid=uid(); t=now(); doc=validate(doc)
         student=self.student(sid)
@@ -95,7 +205,7 @@ class Store:
             self.event(c,pid,"created",dict(stats(doc),assignment=assignment_id))
         return pid
     def projects(self,sid=None):
-        q="SELECT p.id,p.student_id,p.title,p.version,p.status,p.created,p.updated,s.name,s.course,a.title AS assignment_title,a.id AS assignment_id FROM ps_projects p JOIN ps_students s ON p.student_id=s.id LEFT JOIN ps_project_assignments pa ON pa.project_id=p.id JOIN ps_assignments a ON a.id=COALESCE(pa.assignment_id,'default')"
+        q="SELECT p.id,p.student_id,p.title,p.version,p.status,p.created,p.updated,s.name,s.course,a.title AS assignment_title,a.id AS assignment_id FROM ps_projects p JOIN ps_students s ON p.student_id=s.id JOIN ps_enrollments e ON e.student_id=s.id LEFT JOIN ps_project_assignments pa ON pa.project_id=p.id JOIN ps_assignments a ON a.id=COALESCE(pa.assignment_id,'default')"
         with self.conn() as c:
             return [dict(r) for r in self.sql(c,q+(" WHERE p.student_id=?" if sid else "")+" ORDER BY p.updated DESC",(sid,) if sid else ()).fetchall()]
     def project(self,pid,sid=None):
@@ -145,7 +255,7 @@ class Store:
             self.event(c,pid,"integrity_review_requested",{"doc_sha":report["doc_sha"],"policy_sha":report["policy_sha"]})
     def review_queue(self):
         with self.conn() as c:
-            return [dict(r) for r in self.sql(c,"SELECT r.*,p.title,p.status AS project_status,s.name,s.course FROM ps_integrity_reviews r JOIN ps_projects p ON r.project_id=p.id JOIN ps_students s ON p.student_id=s.id ORDER BY r.requested DESC").fetchall()]
+            return [dict(r) for r in self.sql(c,"SELECT r.*,p.title,p.status AS project_status,s.name,s.course FROM ps_integrity_reviews r JOIN ps_projects p ON r.project_id=p.id JOIN ps_students s ON p.student_id=s.id JOIN ps_enrollments e ON e.student_id=s.id ORDER BY r.requested DESC").fetchall()]
     def decide_review(self,rid,decision,note):
         if decision not in ("approved","rejected"):raise ValueError("Invalid review decision.")
         if not note.strip():raise ValueError("Enter a review note.")

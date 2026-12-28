@@ -31,7 +31,7 @@ class IntegrityTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.s=Store(demo_path=self.tmp.name+"/db.sqlite");self.s.init()
-        self.sid=self.s.student_by_code(self.s.create_student("Student","CHEM 121"))["id"]
+        self.sid=self.s.register("Student","student@example.edu","Student passphrase",self.s.create_invite("CHEM 121"))["sid"]
     def tearDown(self):self.tmp.cleanup()
     def scan(self,src):return {"status":"ok","words":90,"characters":600,"lines":10}
     def test_full_page_and_tiling_blocked(self):

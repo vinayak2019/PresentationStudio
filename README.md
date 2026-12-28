@@ -44,14 +44,14 @@ Then run `streamlit run app.py`. This explicit local-only mode uses a SQLite fil
 ### Instructor
 
 1. Sign in with the instructor password.
-2. Under **Student access**, create a display name and course/section for each student; give each student their randomly generated private access code. The code is only shown after creation/reset; the database stores its hash. Students should not share codes.
+2. Under **Class enrollment**, create one course/section enrollment code and share it with that entire class. Students register themselves. Copy the code when it is generated, because only its hash is stored. Close enrollment after registration, or rotate a leaked code.
 3. Filter projects by course and status, inspect drafts/submissions, saved versions, counts and activity records.
 4. Download the exact certified PDF. The instructor may also prepare an editable `.pptx` derivative; this file is explicitly labeled **not a certified PDF**.
-5. A reset code invalidates the old code for subsequent sign-ins but does not force existing sessions to end.
+5. If a student forgets a password, confirm their identity and issue a one-time reset code in the roster. Resetting a password invalidates existing student sessions. Disable an individual course enrollment if needed.
 
 ### Student
 
-1. Sign in using the personal access code.
+1. Choose **Create account** and enter your name, email, the class enrollment code and a private password (12–128 characters). Sign in subsequently with email and password only. Use **Join another course** for additional sections.
 2. Create a project: widescreen or standard slides, a landscape/portrait 48 × 36 / 36 × 48 in research poster, or a 36 × 24 in poster. Choose Blank or Research layout.
 3. Insert text boxes, rectangles, circles, line shapes and images (PNG/JPEG). Click directly in a text box or shape to type, drag its selection border to move, resize using the eight handles, and format from the ribbon. Slides can be added, duplicated, moved and deleted; a poster is one page.
 4. Use Undo/Redo and Present to rehearse. Click Save before leaving the workspace; drafts also auto-save after changes. The design reserves a footer for certification; keep content above it.
@@ -68,9 +68,9 @@ To verify the exact digital submission, upload the PDF at the verification page.
 
 - Standard copy, cut, paste, keyboard shortcuts and text dropping are blocked inside the browser editor. Ordinary images may be uploaded intentionally from files. This restriction is not a secure examination environment: browser developer tools, assistive input mechanisms, screenshots, OCR, manual transcription, images and other devices can bypass it. Do not treat clipboard restrictions or counts as proof of authorship.
 - The server logs timestamped save events, counts of elements/text/images and client-reported clipboard blocking attempts. It does not record raw keystrokes. Snapshot counts are not actual typing speed, time on task, or an AI detector.
-- Submissions are immutable **through the app**; database administrators retain control over the database. There is no cryptographic digital-signature authority. QR verification checks the app's record and optionally the exact file bytes. It does not independently authenticate the person who used an access code.
+- Submissions are immutable **through the app**; database administrators retain control over the database. There is no cryptographic digital-signature authority. QR verification checks the app's record and optionally the exact file bytes. It does not independently authenticate the person who registered or signed in.
 - The QR page is reachable by anyone with the unguessable link. The student is warned before submitting that display name, course, title, and timestamp become visible via that link. Consider using institutional IDs or pseudonyms instead of full student names and review FERPA/institutional privacy requirements before deployment. Do not upload private or regulated data to an unapproved installation.
-- This version uses simple code authentication, not institutional SSO or roles beyond instructor/student. For campus production, consider SSO, server-side rate limiting, account revocation, encrypted backups and retention policies.
+- Student accounts use email and salted password hashes; enrollment codes are shared invitations, not login credentials. Email addresses are self-reported and not verified. Instructor and student are the only roles. For campus production, consider institutional SSO, verified enrollment, network-level rate limiting, encrypted backups and retention policies.
 - The editor supports up to 30 slides, 150 elements per page and a 16 MB serialized document. It supports text boxes, shapes, images, data-based tables and charts, and chemical drawings; animations, video, speaker notes and collaborative co-editing are not yet implemented. The verified artifact is a static PDF. The editable PPTX derivative is instructor-only and does not have an authenticity guarantee.
 - No external APIs or AI subscriptions are needed.
 
@@ -80,7 +80,7 @@ To verify the exact digital submission, upload the PDF at the verification page.
 python -m unittest discover -s tests -v
 ```
 
-Tests cover every physical page preset, access-code isolation, reset, optimistic draft version checks, final submission locks, verified PDF fingerprints, embedded QR URL, and editable PPTX construction. PostgreSQL connection requires your actual Neon database; local tests use SQLite. Also complete a browser acceptance test after deployment: create student, open editor, type, attempt to paste, upload a PNG, add a slide, save, review, certify, scan QR on another device, and upload the downloaded PDF; a modified copy should fail.
+Tests cover every physical page preset, account and course isolation, password reset, optimistic draft version checks, final submission locks, verified PDF fingerprints, embedded QR URL, and editable PPTX construction. PostgreSQL connection requires your actual Neon database; local tests use SQLite. Also complete a browser acceptance test after deployment: create a class code, register a student, open editor, type, attempt to paste, upload a PNG, add a slide, save, review, certify, scan QR on another device, and upload the downloaded PDF; a modified copy should fail.
 
 ## Version 2 — integrity controls and scientific figures
 
@@ -153,3 +153,15 @@ Click **Full screen** in the editor command bar to expand the working area while
 The browser Fullscreen API is used when permitted; in embedded situations with a same-origin Streamlit iframe, the editor can instead maximize within the browser window. Browser controls remain visible in this fallback. If both are blocked by the browser/embedding policy, the editor reports that full screen is unavailable. No database migration or new dependencies are needed.
 
 Validation: all 14 existing Python tests passed. Local Chromium tests exercised both the Fullscreen API and same-origin iframe fallback, including editing, formatting, navigating slides, toggling presentation mode, leaving full screen, and saving. A local Streamlit demo test also passed full-screen editing, autosave, exit and Review & submit.
+
+## Version 5 — self-registration and shared class enrollment
+
+**Instructor:** Open **Class enrollment**, enter a unique course/section label, and generate a single shared code. Copy it and distribute it to the class. The roster populates automatically. Close registration when finished; if a code leaks, rotate it (the new code retains the open/closed setting). Neither closing nor rotating the code prevents already registered students from signing in. The code is reusable by the class during registration only, never as a personal sign-in credential.
+
+**Student:** Create an account once with name, email, password and the class code. Subsequent sign-ins require only email and password. One account can join more courses via **Join another course**; switch among active course workspaces. The instructor's assignment rules use the same generated course labels.
+
+Password recovery: the instructor privately issues a one-time reset code to an identified student. It expires after 24 hours; the student enters it on the **Reset password** tab and chooses a new password. Password resets revoke prior signed-in sessions on their next server interaction. The instructor can disable individual enrollments. Passwords are salted PBKDF2-SHA256 hashes, and invitations/reset codes are hashed. Eight unsuccessful attempts against a registered email temporarily lock that account for two minutes. This is a modest account-level control, not comprehensive abuse protection. Email ownership is not verified; use institutional SSO for stronger identity assurance. No email service is needed.
+
+**Deployment:** reuse the existing Neon URL, instructor password and public base URL. The app creates three new ps_ tables automatically (accounts, course invites and enrollments); no new secrets or libraries are required. The old personal access-code login and manual creation screens have been removed. For this testing release, legacy test students/projects are not migrated and are excluded from the new roster, project list and review queue. No tables or previous certified records are deleted automatically, and Report Studio tables are unaffected. Existing QR records still resolve if the stored records remain; use a fresh Presentation Studio database/branch if you need an entirely empty test environment.
+
+Validation: 18 automated tests passed, including shared-code registration, course ownership, login throttling, disabled enrollments, code rotation/closure and single-use password recovery. Local Streamlit AppTest exercised instructor code creation, two student registrations, returning email/password login, project creation and isolation, and closing enrollment. Live Neon/Community Cloud deployment has not been tested.

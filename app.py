@@ -103,29 +103,69 @@ if "verify" in st.query_params:
     verify_page(st.query_params.get("verify")); st.stop()
 if demo: st.warning("Local demo mode · SQLite storage. QR links will only work from a device that can reach the configured demo URL.")
 
+def sign_in_student(account):
+    st.session_state.clear()
+    st.session_state.role="student"
+    st.session_state.aid=account["id"]
+    st.session_state.auth_version=account["auth_version"]
+    if account.get("sid"):st.session_state.sid=account["sid"]
+    st.session_state.route="home"
+    st.rerun()
+
 if not st.session_state.get("role"):
     header("Presentation Studio","Create slides and research posters in a monitored authoring workspace.")
-    a,b=st.columns([1.2,1])
+    a,b=st.columns([1.45,1])
     with a:
         st.subheader("Student workspace")
-        st.write("Use the private access code from your instructor to open your projects.")
-        with st.form("student_login"):
-            code=st.text_input("Access code",type="password",placeholder="PS-…")
-            login=st.form_submit_button("Open workspace",type="primary",use_container_width=True)
-        if login:
-            student=db.student_by_code(code)
-            if student:
-                st.session_state.role="student";st.session_state.sid=student["id"];st.session_state.route="home";st.rerun()
-            else: st.error("Access code not recognized. Ask your instructor for a current code.")
+        login_tab,register_tab,reset_tab=st.tabs(["Sign in","Create account","Reset password"])
+        with login_tab:
+            st.write("Already registered? Sign in with your email and password.")
+            with st.form("student_login"):
+                email=st.text_input("Email",max_chars=254)
+                pw=st.text_input("Password",type="password",max_chars=128)
+                login=st.form_submit_button("Open workspace",type="primary",use_container_width=True)
+            if login:
+                account=db.authenticate(email,pw)
+                if account:sign_in_student(account)
+                else:time.sleep(.6);st.error("Email or password incorrect, or sign-in temporarily locked. Try again later.")
+        with register_tab:
+            st.write("Use the enrollment code your instructor shared with the class. You only need it to join a course.")
+            with st.form("student_register",clear_on_submit=True):
+                reg_name=st.text_input("Full name",max_chars=120)
+                reg_email=st.text_input("Email address",max_chars=254)
+                reg_code=st.text_input("Class enrollment code",type="password",max_chars=100)
+                reg_pw=st.text_input("Create password",type="password",max_chars=128,help="Use at least 12 characters, and a password you do not use elsewhere.")
+                reg_confirm=st.text_input("Confirm password",type="password",max_chars=128)
+                register=st.form_submit_button("Create account",type="primary",use_container_width=True)
+            if register:
+                try:
+                    if reg_pw!=reg_confirm:raise ValueError("Passwords do not match.")
+                    account=db.register(reg_name,reg_email,reg_pw,reg_code)
+                    sign_in_student(account)
+                except ValueError as ex:st.error(str(ex))
+        with reset_tab:
+            st.write("If you forgot your password, ask the instructor for a one-time password reset code.")
+            with st.form("student_reset",clear_on_submit=True):
+                reset_email=st.text_input("Account email",max_chars=254)
+                reset_code=st.text_input("Password reset code",type="password",max_chars=100)
+                new_pw=st.text_input("New password",type="password",max_chars=128)
+                new_confirm=st.text_input("Confirm new password",type="password",max_chars=128)
+                reset=st.form_submit_button("Reset password",type="primary",use_container_width=True)
+            if reset:
+                try:
+                    if new_pw!=new_confirm:raise ValueError("Passwords do not match.")
+                    db.reset_password(reset_email,reset_code,new_pw)
+                    st.success("Password updated. Use the Sign in tab with your new password.")
+                except ValueError as ex:st.error(str(ex))
     with b:
         st.subheader("Instructor access")
-        st.write("Manage student codes, review work and retrieve certified submissions.")
+        st.write("Manage class enrollment, review work and retrieve certified submissions.")
         with st.form("instructor_login"):
             pw=st.text_input("Instructor password",type="password")
             entered=st.form_submit_button("Sign in",use_container_width=True)
         if entered:
             if hmac.compare_digest(pw.encode(),password.encode()):
-                st.session_state.role="instructor";st.rerun()
+                st.session_state.clear();st.session_state.role="instructor";st.rerun()
             else: time.sleep(.8);st.error("Incorrect password.")
         if demo: st.caption("Default local demo password: demo-instructor-only (unless overridden).")
     st.divider()
@@ -218,11 +258,11 @@ def show_submission(rec,instructor=False):
     pdf_preview(rec["pdf"],"cert_preview_"+rec["token"])
 
 def instructor():
-    header("Instructor dashboard","Manage student access and review projects.")
+    header("Instructor dashboard","Manage class enrollment and review projects.")
     p=db.projects(); students=db.students()
     a,b,c,d=st.columns(4)
-    a.metric("Students",len(students));b.metric("Projects",len(p));c.metric("Drafts",sum(x["status"]=="draft" for x in p));d.metric("Certified",sum(x["status"]=="submitted" for x in p))
-    tabs=st.tabs(["Projects","Student access","Assignment rules","Review queue"])
+    a.metric("Students",len({s["account_id"] for s in students}));b.metric("Projects",len(p));c.metric("Drafts",sum(x["status"]=="draft" for x in p));d.metric("Certified",sum(x["status"]=="submitted" for x in p))
+    tabs=st.tabs(["Projects","Class enrollment","Assignment rules","Review queue"])
     with tabs[2]:
         st.subheader("Integrity policies")
         st.caption("Rules apply to all drafts linked to the assignment. Changing a rule invalidates previous approvals; certified records are unchanged.")
@@ -232,7 +272,7 @@ def instructor():
         with st.form("policy_"+sel):
             if selected is None:
                 title=st.text_input("Assignment title",max_chars=120)
-                course=st.text_input("Course / section (exact match; blank = all courses)",max_chars=120)
+                course=st.selectbox("Course / section",[""]+[r["course"] for r in db.invites()],format_func=lambda c:c or "All courses")
             rules=rule_fields(selected["rules"] if selected else policy())
             apply=st.form_submit_button("Save integrity rules",type="primary")
         if apply:
@@ -264,26 +304,53 @@ def instructor():
                     except ValueError as ex:st.error(str(ex))
             else:st.info("Decision: "+r["status"]+" — "+r["note"])
     with tabs[1]:
-        st.subheader("Create student access")
-        with st.form("add_student",clear_on_submit=True):
-            c1,c2=st.columns(2)
-            name=c1.text_input("Student display name",max_chars=120)
-            course=c2.text_input("Course / section",max_chars=120)
-            create=st.form_submit_button("Create access code",type="primary")
+        st.subheader("Class enrollment codes")
+        st.write("Generate one code per course or section and share it with the whole class. Students use it to register or join the course, then sign in with their own password.")
+        with st.form("add_course",clear_on_submit=True):
+            course_name=st.text_input("Course / section",max_chars=120,placeholder="CHEM 121 – Fall 2027")
+            create=st.form_submit_button("Generate class enrollment code",type="primary")
         if create:
-            if not name.strip(): st.error("Enter a name.")
-            else:
-                st.session_state.new_code=db.create_student(name,course);st.rerun()
-        if st.session_state.get("new_code"):
-            st.success("Share this private access code with the student. It grants access to their projects.")
-            st.code(st.session_state.new_code,language=None)
-            if st.button("Hide code"):st.session_state.pop("new_code");st.rerun()
+            try:
+                code=db.create_invite(course_name)
+                st.session_state.issued_invite={"course":course_name.strip(),"code":code};st.rerun()
+            except ValueError as ex:st.error(str(ex))
+        if st.session_state.get("issued_invite"):
+            issued=st.session_state.issued_invite
+            st.success("Share this enrollment code with "+issued["course"]+". Copy it now; only the hash is stored.")
+            st.code(issued["code"],language=None)
+            if st.button("Hide class code"):st.session_state.pop("issued_invite",None);st.rerun()
+        invites=db.invites()
+        if invites:
+            st.dataframe([{"Course":r["course"],"Enrollment": "Open" if r["active"] else "Closed","Registered students":r["enrolled"],"Updated (UTC)":r["updated"]} for r in invites],hide_index=True,use_container_width=True)
+            selected_course=st.selectbox("Manage course enrollment",options=[r["course"] for r in invites])
+            selected_invite=next(r for r in invites if r["course"]==selected_course)
+            c1,c2=st.columns(2)
+            if c1.button("Close enrollment" if selected_invite["active"] else "Reopen enrollment"):
+                db.set_invite_active(selected_course,not selected_invite["active"]);st.session_state.pop("issued_invite",None);st.rerun()
+            if c2.button("Generate replacement class code"):
+                st.session_state.issued_invite={"course":selected_course,"code":db.rotate_invite(selected_course)};st.rerun()
+            st.caption("Closing or rotating a code blocks future use of that code (rotation preserves the current open/closed setting). Existing registered students can still sign in.")
+        st.divider()
+        st.subheader("Registered students")
         if students:
-            st.dataframe([{"Name":s["name"],"Course":s["course"],"Created (UTC)":s["created"]} for s in students],use_container_width=True,hide_index=True)
-            sid=st.selectbox("Reset an access code",options=[s["id"] for s in students],format_func=lambda k:next(s["name"]+" · "+s["course"]+" · "+k[:6] for s in students if s["id"]==k))
-            if st.button("Generate replacement code"):
-                st.session_state.new_code=db.reset_code(sid);st.rerun()
-            st.caption("A replacement invalidates the previous code for future sign-ins, but does not end already active sessions.")
+            roster_courses=["All registered courses"]+sorted({s["course"] for s in students})
+            roster_filter=st.selectbox("Filter roster by course",roster_courses)
+            roster=[s for s in students if roster_filter=="All registered courses" or s["course"]==roster_filter]
+            st.dataframe([{"Name":s["name"],"Email":s["email"],"Course":s["course"],"Access":"Active" if s["active"] else "Disabled","Registered (UTC)":s["created"]} for s in roster],use_container_width=True,hide_index=True)
+            with st.expander("Manage individual enrollment / password recovery"):
+                selected_sid=st.selectbox("Student enrollment",options=[s["id"] for s in roster],format_func=lambda k:next(s["name"]+" · "+s["email"]+" · "+s["course"] for s in roster if s["id"]==k))
+                selected_student=next(s for s in roster if s["id"]==selected_sid)
+                if st.button("Disable enrollment" if selected_student["active"] else "Enable enrollment"):
+                    db.set_student_active(selected_sid,not selected_student["active"]);st.rerun()
+                if st.button("Issue one-time password reset code"):
+                    st.session_state.issued_reset={"email":selected_student["email"],"code":db.issue_password_reset(selected_student["account_id"])};st.rerun()
+                st.caption("Only issue a reset after confirming the student's identity. The code is valid for 24 hours and works once.")
+                if st.session_state.get("issued_reset"):
+                    reset=st.session_state.issued_reset
+                    st.warning("Privately share this reset code with "+reset["email"]+".")
+                    st.code(reset["code"],language=None)
+                    if st.button("Hide reset code"):st.session_state.pop("issued_reset",None);st.rerun()
+        else:st.info("Students appear here automatically after self-registration.")
     with tabs[0]:
         if not p: st.info("Student projects will appear here."); return
         courses=["All courses"]+sorted(set(x["course"] for x in p if x["course"]))
@@ -317,13 +384,43 @@ def instructor():
 
 if st.session_state.role=="instructor":
     instructor();st.stop()
+account=db.account_session(st.session_state.get("aid"),st.session_state.get("auth_version"))
+if not account:logout()
+aid=account["id"]
+enrollments=db.account_students(aid)
+active_enrollments=[r for r in enrollments if r["active"]]
 sid=st.session_state.get("sid")
-student=db.student(sid)
-if not student or not student["active"]: logout()
+student=next((r for r in active_enrollments if r["id"]==sid),None)
 route=st.session_state.get("route","home")
+if route!="home" and not student:reroute("home")
 
 if route=="home":
-    header(f"Welcome, {student['name']}",student["course"] or "Student workspace")
+    header(f"Welcome, {account['name']}",account["email"])
+    with st.expander("Join another course",expanded=not active_enrollments):
+        with st.form("join_course",clear_on_submit=True):
+            join_code=st.text_input("New class enrollment code",type="password",max_chars=100)
+            join=st.form_submit_button("Join course",type="primary")
+        if join:
+            try:
+                st.session_state.sid=db.join_course(aid,account["auth_version"],join_code)
+                st.session_state.pop("student_course",None)
+                st.session_state.pop("project_id",None)
+                st.session_state.pop("editor_page",None)
+                st.rerun()
+            except ValueError as ex:st.error(str(ex))
+    if not active_enrollments:
+        st.info("No active course enrollments. Use a new class enrollment code, or contact your instructor.")
+        st.stop()
+    course_options=[r["id"] for r in active_enrollments]
+    if st.session_state.get("student_course") not in course_options:
+        st.session_state.pop("student_course",None)
+    selected_sid=st.selectbox("Course workspace",course_options,index=course_options.index(sid) if sid in course_options else 0,format_func=lambda k:next(r["course"] for r in active_enrollments if r["id"]==k),key="student_course")
+    if selected_sid!=sid:
+        st.session_state.sid=selected_sid
+        st.session_state.pop("project_id",None)
+        st.session_state.pop("editor_page",None)
+    sid=selected_sid
+    student=next(r for r in active_enrollments if r["id"]==sid)
     st.subheader("Create a project")
     assignments=db.assignments(student["course"])
     with st.form("create"):

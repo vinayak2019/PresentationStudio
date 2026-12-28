@@ -1,5 +1,5 @@
 """Official PDF renderer and instructor-only editable PPTX derivative."""
-import base64, io, os
+import base64, io, os, math
 import qrcode
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
@@ -8,12 +8,63 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 import reportlab
 from PIL import Image
-from .model import PRESETS, footer_h
+from .model import PRESETS, footer_h, has_text, text_color, text_padding
 from .figures import FIGURE_TYPES, figure_png
 
 FONTS=os.path.join(os.path.dirname(reportlab.__file__),"fonts")
 pdfmetrics.registerFont(TTFont("StudioSans",os.path.join(FONTS,"Vera.ttf")))
 pdfmetrics.registerFont(TTFont("StudioSansBold",os.path.join(FONTS,"VeraBd.ttf")))
+pdfmetrics.registerFont(TTFont("StudioSansItalic",os.path.join(FONTS,"VeraIt.ttf")))
+pdfmetrics.registerFont(TTFont("StudioSansBoldItalic",os.path.join(FONTS,"VeraBI.ttf")))
+
+# Bundle unmodified SIL-OFL Liberation fonts so browser, PDF and editable Office faces use compatible metrics.
+EDITOR_FONTS=os.path.join(os.path.dirname(__file__),"editor","fonts")
+for family in ("Sans","Serif","Mono"):
+    for style in ("Regular","Bold","Italic","BoldItalic"):
+        name="Liberation"+family+"-"+style
+        pdfmetrics.registerFont(TTFont(name,os.path.join(EDITOR_FONTS,name+".ttf")))
+
+def font_name(e):
+    bold,italic=e.get("bold",False),e.get("italic",False)
+    fonts={key:tuple("Liberation"+family+"-"+style for style in ("Regular","Bold","Italic","BoldItalic")) for key,family in (("Arial","Sans"),("Times New Roman","Serif"),("Courier New","Mono"))}
+    return fonts.get(e.get("font","Arial"),fonts["Arial"])[int(bold)+2*int(italic)]
+
+def visible_lines(e,sx=1,sy=1):
+    font=font_name(e);size=e.get("size",28)*sy;px,py=text_padding(e);px*=sx;py*=sy
+    width=e["w"]*sx; height=e["h"]*sy
+    lines=wrap(e.get("text",""),font,size,max(1,width-2*px))
+    max_lines=max(0,1+math.floor((height-2*py-size)/(size*1.22)))
+    return lines[:max_lines],font,size,px,py
+
+def draw_text(c,e,x,y,ew,eh,sx,sy):
+    if not e.get("text"):return
+    lines,font,fs,px,py=visible_lines(e,sx,sy)
+    if not lines:return
+    c.setFont(font,fs);c.setFillColor(HexColor(text_color(e)));c.setStrokeColor(HexColor(text_color(e)))
+    content=fs+(len(lines)-1)*1.22*fs
+    free=max(0,eh-2*py-content);vertical=e.get("valign","middle" if e["type"]=="shape" else "top")
+    offset=free/2 if vertical=="middle" else free if vertical=="bottom" else 0
+    baseline=y+eh-py-fs-offset
+    align=e.get("align","center" if e["type"]=="shape" else "left")
+    for line in lines:
+        tw=pdfmetrics.stringWidth(line,font,fs)
+        xx=x+(ew-tw)/2 if align=="center" else x+ew-px-tw if align=="right" else x+px
+        c.drawString(xx,baseline,line)
+        if e.get("underline") and line:
+            c.setLineWidth(max(.4,fs*.055));c.line(xx,baseline-fs*.10,xx+tw,baseline-fs*.10)
+        baseline-=fs*1.22
+
+def draw_text_object(c,e,x,y,ew,eh,sx,sy):
+    shape=e["type"]=="shape"; ellipse=shape and e.get("shape")=="ellipse"
+    fill=not e.get("transparent",not shape); stroke=e.get("outline_width",0)>0
+    if fill:c.setFillColor(HexColor(e.get("fill","#ffffff")))
+    if stroke:c.setStrokeColor(HexColor(e.get("outline","#6650a4")));c.setLineWidth(e["outline_width"]*sy)
+    if fill or stroke:
+        # Inset stroke so the exported object stays inside its selection bounds.
+        inset=min(ew/2,eh/2,e.get("outline_width",0)*sy/2) if stroke else 0
+        if ellipse:c.ellipse(x+inset,y+inset,x+ew-inset,y+eh-inset,stroke=int(stroke),fill=int(fill))
+        else:c.rect(x+inset,y+inset,max(0,ew-2*inset),max(0,eh-2*inset),stroke=int(stroke),fill=int(fill))
+    draw_text(c,e,x,y,ew,eh,sx,sy)
 
 def qr_png(url):
     im=qrcode.make(url,box_size=8,border=4).convert("RGB")
@@ -56,17 +107,8 @@ def render_pdf(doc,title,name,submitted="",url=None,token=None):
             x=e["x"]*sx; y=ph-(e["y"]+e["h"])*sy; ew=e["w"]*sx; eh=e["h"]*sy
             c.saveState()
             path=c.beginPath(); path.rect(x,y,ew,eh); c.clipPath(path,stroke=0,fill=0)
-            if e["type"]=="text":
-                if not e["transparent"]:
-                    c.setFillColor(HexColor(e["fill"])); c.rect(x,y,ew,eh,stroke=0,fill=1)
-                fs=e["size"]*sy; pad=6*sx; font="StudioSansBold" if e["bold"] else "StudioSans"; c.setFont(font,fs)
-                c.setFillColor(HexColor(e["color"])); baseline=y+eh-6*sy-fs
-                for line in wrap(e["text"],font,fs,max(1,ew-2*pad)):
-                    if baseline<y: break
-                    if e["align"]=="center": c.drawCentredString(x+ew/2,baseline,line)
-                    elif e["align"]=="right": c.drawRightString(x+ew-pad,baseline,line)
-                    else: c.drawString(x+pad,baseline,line)
-                    baseline-=fs*1.22
+            if has_text(e):
+                draw_text_object(c,e,x,y,ew,eh,sx,sy)
             elif e["type"] in ("image",*FIGURE_TYPES):
                 raw=image_bytes(e) if e["type"]=="image" else figure_png(e)
                 band=caption_height(e,eh,sy)
@@ -80,10 +122,8 @@ def render_pdf(doc,title,name,submitted="",url=None,token=None):
                         if baseline<y:break
                         c.drawString(x+4*sx,baseline,line);baseline-=fs*1.2
             else:
-                c.setFillColor(HexColor(e["fill"])); c.setStrokeColor(HexColor(e["color"])); c.setLineWidth(max(1,sy*2))
-                if e["shape"]=="ellipse": c.ellipse(x,y,x+ew,y+eh,stroke=0,fill=1)
-                elif e["shape"]=="line": c.line(x,y+eh/2,x+ew,y+eh/2)
-                else: c.rect(x,y,ew,eh,stroke=0,fill=1)
+                c.setStrokeColor(HexColor(e["color"]));c.setLineWidth(max(1,sy*e.get("line_width",2)))
+                c.line(x,y+eh/2,x+ew,y+eh/2)
             c.restoreState()
         c.setFillColor(HexColor("#f4f2f8")); c.rect(0,0,pw,footer,fill=1,stroke=0)
         c.setFillColor(HexColor("#393255")); c.setFont("StudioSansBold",footer*.18)
@@ -104,7 +144,7 @@ def render_pptx(doc,title,name,submitted="",url=None,token=None):
     from pptx.util import Inches, Pt
     from pptx.dml.color import RGBColor
     from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR
-    from pptx.enum.text import PP_ALIGN
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR, MSO_AUTO_SIZE
     w,h,iw,ih,_=PRESETS[doc["preset"]]; sx,sy=iw/w,ih/h; footer=footer_h(h)
     prs=Presentation(); prs.slide_width=Inches(iw); prs.slide_height=Inches(ih)
     prs.core_properties.title=title; prs.core_properties.author=name
@@ -113,15 +153,23 @@ def render_pptx(doc,title,name,submitted="",url=None,token=None):
         s=prs.slides.add_slide(prs.slide_layouts[6]); s.background.fill.solid(); s.background.fill.fore_color.rgb=rgb(p["background"])
         for e in p["items"]:
             x,y,bw,bh=[Inches(v) for v in (e["x"]*sx,e["y"]*sy,e["w"]*sx,e["h"]*sy)]
-            if e["type"]=="text":
-                sh=s.shapes.add_textbox(x,y,bw,bh); tf=sh.text_frame; tf.word_wrap=True
-                tf.margin_left=tf.margin_right=Inches(6*sx); tf.margin_top=tf.margin_bottom=Inches(6*sy)
-                if not e["transparent"]: sh.fill.solid(); sh.fill.fore_color.rgb=rgb(e["fill"])
-                for j,line in enumerate(e["text"].split("\n")):
+            if has_text(e):
+                shape=e["type"]=="shape"
+                if shape:sh=s.shapes.add_shape(MSO_SHAPE.OVAL if e.get("shape")=="ellipse" else MSO_SHAPE.RECTANGLE,x,y,bw,bh)
+                else:sh=s.shapes.add_textbox(x,y,bw,bh)
+                tf=sh.text_frame;tf.word_wrap=True;tf.auto_size=MSO_AUTO_SIZE.NONE
+                px,py=text_padding(e)
+                tf.margin_left=tf.margin_right=Inches(px*sx);tf.margin_top=tf.margin_bottom=Inches(py*sy)
+                tf.vertical_anchor={"top":MSO_ANCHOR.TOP,"middle":MSO_ANCHOR.MIDDLE,"bottom":MSO_ANCHOR.BOTTOM}[e.get("valign","middle" if shape else "top")]
+                if not e.get("transparent",not shape):sh.fill.solid();sh.fill.fore_color.rgb=rgb(e.get("fill","#ffffff"))
+                else:sh.fill.background()
+                if e.get("outline_width",0)>0:sh.line.color.rgb=rgb(e.get("outline","#6650a4"));sh.line.width=Pt(e["outline_width"]*sy*72)
+                else:sh.line.fill.background()
+                for j,line in enumerate(e.get("text","").split("\n")):
                     par=tf.paragraphs[0] if j==0 else tf.add_paragraph()
-                    par.text=line; par.alignment={"left":PP_ALIGN.LEFT,"right":PP_ALIGN.RIGHT,"center":PP_ALIGN.CENTER}[e["align"]]
-                    par.font.name="Arial"; par.font.size=Pt(e["size"]*sy*72); par.font.bold=e["bold"]; par.font.color.rgb=rgb(e["color"])
-                    par.space_before=Pt(0); par.space_after=Pt(0)
+                    par.text=line;par.alignment={"left":PP_ALIGN.LEFT,"right":PP_ALIGN.RIGHT,"center":PP_ALIGN.CENTER}[e.get("align","center" if shape else "left")]
+                    par.font.name=e.get("font","Arial");par.font.size=Pt(e.get("size",28)*sy*72);par.font.bold=e.get("bold",False);par.font.italic=e.get("italic",False);par.font.underline=e.get("underline",False);par.font.color.rgb=rgb(text_color(e))
+                    par.space_before=Pt(0);par.space_after=Pt(0);par.line_spacing=1.22
             elif e["type"] in ("image",*FIGURE_TYPES):
                 band=int(caption_height(e,bh,Inches(sy))); usable=max(1,bh-band)
                 if e["type"]=="table":
@@ -152,12 +200,8 @@ def render_pptx(doc,title,name,submitted="",url=None,token=None):
                     tf=cap.text_frame;tf.margin_top=tf.margin_bottom=Pt(0);tf.margin_left=tf.margin_right=Pt(2);tf.text=figure_label(e);tf.word_wrap=True
                     for p2 in tf.paragraphs:p2.font.size=Pt(max(5,min(12*sy*72,band/12700*.37)));p2.font.color.rgb=rgb("#35314b")
             else:
-                if e["shape"]=="line":
-                    sh=s.shapes.add_connector(MSO_CONNECTOR.STRAIGHT,x,y+bh//2,x+bw,y+bh//2)
-                    sh.line.color.rgb=rgb(e["color"]); sh.line.width=Pt(max(1,sy*144))
-                else:
-                    sh=s.shapes.add_shape(MSO_SHAPE.OVAL if e["shape"]=="ellipse" else MSO_SHAPE.RECTANGLE,x,y,bw,bh)
-                    sh.fill.solid(); sh.fill.fore_color.rgb=rgb(e["fill"]); sh.line.fill.background()
+                sh=s.shapes.add_connector(MSO_CONNECTOR.STRAIGHT,x,y+bh//2,x+bw,y+bh//2)
+                sh.line.color.rgb=rgb(e["color"]);sh.line.width=Pt(max(1,sy*72*e.get("line_width",2)))
         fy=Inches((h-footer)*sy); fh=Inches(footer*sy)
         sh=s.shapes.add_shape(MSO_SHAPE.RECTANGLE,0,fy,Inches(iw),fh); sh.fill.solid(); sh.fill.fore_color.rgb=rgb("#f4f2f8"); sh.line.fill.background()
         box=s.shapes.add_textbox(Inches(.15),fy,Inches(iw-footer*sy-.2),fh)

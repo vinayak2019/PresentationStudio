@@ -2,7 +2,7 @@
 import base64, io, re, subprocess, threading, math, time, os
 from collections import OrderedDict
 from PIL import Image, ImageOps
-from .model import PRESETS, footer_h, canonical, digest
+from .model import PRESETS, footer_h, canonical, digest, has_text, text_color
 
 DEFAULT_POLICY = {
     "max_image_pct":45, "max_total_image_pct":55, "min_slide_words":6, "min_poster_words":60,
@@ -47,27 +47,27 @@ def contrast(a,b):
     a,b=sorted((luminance(a),luminance(b))); return (b+.05)/(a+.05)
 def visible_words(page,kind):
     """Conservative box-based estimate of readable exported text, not keystrokes."""
-    from .exports import wrap
+    from .exports import visible_lines
     count=0; elements=page["items"]; seen=set()
     for i,e in enumerate(elements):
-        if e["type"]!="text" or e["size"] < (16 if kind=="poster" else 14): continue
-        normalized=" ".join(e["text"].lower().split())
+        if not has_text(e) or e.get("size",28) < (16 if kind=="poster" else 14): continue
+        normalized=" ".join(e.get("text","").lower().split())
+        if not normalized:continue
         if normalized in seen or normalized in ("type your text","author(s) • institution","author(s) • course • date","background and research question","describe your experimental or computational approach","add figures, observations, and interpretation"):continue
         r=rect(e); cov=[]
         for above in elements[i+1:]:
-            if above["type"] in ("image","table","chart","molecule") or (above["type"]=="shape" and above["shape"]!="line") or above["type"]=="text":cov.append(intersection(r,rect(above)))
+            if above["type"] in ("image","table","chart","molecule") or has_text(above) and (above.get("text") or not above.get("transparent",above["type"]=="text") or above.get("outline_width",0)>0):cov.append(intersection(r,rect(above)))
         if union_area(cov)>area(r)*.25: continue
-        bg=e["fill"] if not e["transparent"] else page["background"]
-        if e["transparent"]:
+        transparent=e.get("transparent",e["type"]=="text")
+        bg=e.get("fill","#ffffff") if not transparent else page["background"]
+        if transparent:
             for under in elements[:i]:
                 if area(intersection(r,rect(under)))>=area(r)*.75:
-                    if under["type"]=="shape" and under["shape"]=="rectangle":bg=under["fill"]
-                    elif under["type"]=="text" and not under["transparent"]:bg=under["fill"]
-        if contrast(e["color"],bg)<3: continue
-        font="StudioSansBold" if e["bold"] else "StudioSans"
-        lines=wrap(e["text"],font,e["size"],max(1,e["w"]-12))
-        max_lines=max(0,1+math.floor((e["h"]-6-e["size"])/(e["size"]*1.22)))
-        visible=" ".join(lines[:max_lines])
+                    if under["type"]=="shape" and under["shape"]=="rectangle" and not under.get("transparent",False):bg=under["fill"]
+                    elif under["type"]=="text" and not under.get("transparent",True):bg=under["fill"]
+        if contrast(text_color(e),bg)<3: continue
+        lines,*_=visible_lines(e)
+        visible=" ".join(lines)
         if visible:seen.add(normalized);count+=words(visible)
     return count
 

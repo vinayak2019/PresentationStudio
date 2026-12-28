@@ -47,7 +47,9 @@ def clean_filename(title): return re.sub(r"[^A-Za-z0-9._-]+","_",title).strip("_
 def verification_url(token): return base_url+"/?verify="+token
 def reroute(route,pid=None):
     st.session_state.route=route
-    if pid: st.session_state.project_id=pid
+    if pid:
+        if st.session_state.get("project_id")!=pid:st.session_state.pop("editor_page",None)
+        st.session_state.project_id=pid
     if route=="edit": st.session_state.editor_instance=uid()
     st.session_state.pop("ack",None)
     st.rerun()
@@ -351,8 +353,15 @@ pid=st.session_state.get("project_id")
 pr=db.project(pid,sid) if pid else None
 if not pr: reroute("home")
 if pr["status"]=="submitted": route="submitted"
-header(pr["title"],student["name"]+(" · "+student["course"] if student["course"] else ""))
-if st.button("← My projects"): reroute("home")
+if route=="edit":
+    st.markdown("""<style>
+    .block-container{max-width:none;padding-top:.85rem;padding-bottom:.8rem;padding-left:1.5rem;padding-right:1.5rem}
+    [data-testid="stHeader"]{display:none}
+    </style>""",unsafe_allow_html=True)
+
+else:
+    header(pr["title"],student["name"]+(" · "+student["course"] if student["course"] else ""))
+    if st.button("← My projects"): reroute("home")
 if route=="submitted":
     rec=db.submission(pid=pid,include_pdf=True)
     if rec:show_submission(rec)
@@ -442,12 +451,15 @@ elif route=="builder":
 else:
     w,h,iw,ih,kind=PRESETS[pr["doc"]["preset"]]
     ack=st.session_state.get("ack",{})
-    value=editor(project_id=pid,doc=editor_doc(pr["doc"]),version=pr["version"],dims={"w":w,"h":h,"iw":iw,"ih":ih,"kind":kind},ack_nonce=ack.get("nonce"),error=ack.get("error"),key="editor_"+pid+"_"+st.session_state.get("editor_instance","initial"),default=None)
+    value=editor(project_id=pid,project_title=pr["title"],author=student["name"],initial_page=st.session_state.get("editor_page"),doc=editor_doc(pr["doc"]),version=pr["version"],dims={"w":w,"h":h,"iw":iw,"ih":ih,"kind":kind},ack_nonce=ack.get("nonce"),error=ack.get("error"),key="editor_"+pid+"_"+st.session_state.get("editor_instance","initial"),default=None)
     if isinstance(value,dict) and value.get("project_id")==pid and isinstance(value.get("nonce"),str) and value["nonce"]!=ack.get("nonce"):
         nonce=value["nonce"]
         try:
             db.save(pid,sid,int(value["base_version"]),value["doc"],value.get("blocked",0))
             st.session_state.ack={"nonce":nonce}
+            st.session_state.editor_page=value.get("page_id")
+            if value.get("action")=="home":reroute("home")
+            if value.get("action")=="logout":logout()
             if value.get("action")=="review":
                 st.session_state.route="review";st.rerun()
             if value.get("action")=="builder":
@@ -459,4 +471,4 @@ else:
             st.session_state.ack={"nonce":nonce,"error":str(e)[:180]};st.rerun()
         except Exception:
             st.session_state.ack={"nonce":nonce,"error":"Save failed. Check your connection or reduce the project size."};st.rerun()
-    st.caption("Clipboard restrictions apply within the authoring canvas. External images require source details and captions under default integrity rules. Use + Data / molecule for scientific figures; Review & submit runs server-side integrity checks.")
+    st.caption("Clipboard restrictions apply within the authoring canvas. External images require source details and captions under default integrity rules. Use Insert → Data / molecule for scientific figures; Review & submit runs server-side integrity checks.")

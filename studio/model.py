@@ -10,6 +10,7 @@ PRESETS = {
     "Research poster (36 × 48 in)": (900, 1200, 36, 48, "poster"),
     "Research poster (36 × 24 in)": (1080, 720, 36, 24, "poster"),
 }
+FONT_FAMILIES=("Arial","Times New Roman","Courier New")
 MAX_JSON = 16 * 1024 * 1024
 COLORS = re.compile(r"^#[0-9a-fA-F]{6}$")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
@@ -28,6 +29,27 @@ def footer_h(height): return max(46, height * .075)
 def canonical(doc):
     return json.dumps(doc,sort_keys=True,separators=(",",":"),ensure_ascii=False)
 def digest(data): return hashlib.sha256(data).hexdigest()
+
+def text_style(el,shape=False):
+    """Normalize only supported text attributes. Old document fields stay compatible."""
+    txt=el.get("text","")
+    if not isinstance(txt,str) or len(txt)>20000:raise ValueError("Text element exceeds 20,000 characters")
+    return {"text":txt,"size":number(el.get("size"),8,160,28),
+            "bold":bool(el.get("bold",False)),"italic":bool(el.get("italic",False)),
+            "underline":bool(el.get("underline",False)),
+            "font":el.get("font") if el.get("font") in FONT_FAMILIES else "Arial",
+            "align":el.get("align") if el.get("align") in ("left","center","right") else ("center" if shape else "left"),
+            "valign":el.get("valign") if el.get("valign") in ("top","middle","bottom") else ("middle" if shape else "top")}
+
+def has_text(e):
+    return e["type"]=="text" or e["type"]=="shape" and e.get("shape")!="line"
+
+def text_color(e):
+    return e.get("text_color","#29273a") if e["type"]=="shape" else e.get("color","#222640")
+
+def text_padding(e):
+    # Ellipse text fits inside a smaller rectangle inscribed in the oval.
+    return (max(6,e["w"]*.15),max(6,e["h"]*.15)) if e["type"]=="shape" and e.get("shape")=="ellipse" else (6,6)
 
 def text_box(x,y,w,h,text,size=32,bold=False,fg="#222640",align="left"):
     return {"id":uid(),"type":"text","x":x,"y":y,"w":w,"h":h,"text":text,"size":size,"bold":bold,"color":fg,"fill":"#ffffff","transparent":True,"align":align}
@@ -80,18 +102,22 @@ def validate(doc):
             e={"id":unique(el.get("id")),"type":t,"w":ew,"h":eh,
                 "x":number(el.get("x"),0,w-ew,0),"y":number(el.get("y"),0,usable-eh,0)}
             if t=="text":
-                txt=el.get("text","")
-                if not isinstance(txt,str) or len(txt)>20000: raise ValueError("Text element exceeds 20,000 characters")
-                e.update(text=txt,size=number(el.get("size"),8,160,28),bold=bool(el.get("bold")),
-                         color=color(el.get("color"),"#222640"),fill=color(el.get("fill")),transparent=bool(el.get("transparent",True)),
-                         align=el.get("align") if el.get("align") in ("left","center","right") else "left")
+                e.update(text_style(el))
+                e.update(color=color(el.get("color"),"#222640"),fill=color(el.get("fill")),transparent=bool(el.get("transparent",True)),
+                         outline=color(el.get("outline"),"#6650a4"),outline_width=number(el.get("outline_width"),0,12,0),auto_grow=bool(el.get("auto_grow",True)))
             elif t=="image":
                 e["src"]=image_data(el.get("src"))
                 for k,limit in (("caption",220),("source",240),("source_kind",80)):
                     v=el.get(k,"");e[k]=v.strip()[:limit] if isinstance(v,str) else ""
             elif t in FIGURE_TYPES: e.update(sanitize(el))
-            else: e.update(shape=el.get("shape") if el.get("shape") in ("rectangle","ellipse","line") else "rectangle",
-                           fill=color(el.get("fill"),"#dcd6ed"),color=color(el.get("color"),"#393255"))
+            else:
+                e.update(shape=el.get("shape") if el.get("shape") in ("rectangle","ellipse","line") else "rectangle",
+                         fill=color(el.get("fill"),"#dcd6ed"),color=color(el.get("color"),"#393255"),
+                         transparent=bool(el.get("transparent",False)),outline=color(el.get("outline"),"#6650a4"),outline_width=number(el.get("outline_width"),0,12,0))
+                if e["shape"]=="line":
+                    e["line_width"]=number(el.get("line_width"),1,20,2)
+                else:
+                    e.update(text_style(el,True));e["text_color"]=color(el.get("text_color"),"#29273a")
             q["items"].append(e)
         out["pages"].append(q)
     return out

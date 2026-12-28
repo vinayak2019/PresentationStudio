@@ -1,0 +1,8 @@
+streamlit>=1.40,<2
+psycopg[binary]>=3.2,<4
+Pillow>=10,<13
+reportlab>=4.2,<5
+qrcode[pil]>=7.4,<9
+python-pptx>=1.0,<2
+
+PyMuPDF>=1.24,<2

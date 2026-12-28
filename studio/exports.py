@@ -9,6 +9,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 import reportlab
 from PIL import Image
 from .model import PRESETS, footer_h
+from .figures import FIGURE_TYPES, figure_png
 
 FONTS=os.path.join(os.path.dirname(reportlab.__file__),"fonts")
 pdfmetrics.registerFont(TTFont("StudioSans",os.path.join(FONTS,"Vera.ttf")))
@@ -19,6 +20,11 @@ def qr_png(url):
     data=io.BytesIO(); im.save(data,format="PNG"); return data.getvalue()
 
 def image_bytes(e): return base64.b64decode(e["src"].split(",",1)[1])
+def figure_label(e):
+    caption=e.get("caption",""); source=e.get("source","")
+    return caption+((" | Source: "+source) if source else "")
+def caption_height(e,height,scale):
+    return min(height*.30,36*scale) if figure_label(e) else 0
 
 def contain(raw,w,h):
     with Image.open(io.BytesIO(raw)) as im: iw,ih=im.size
@@ -61,9 +67,18 @@ def render_pdf(doc,title,name,submitted="",url=None,token=None):
                     elif e["align"]=="right": c.drawRightString(x+ew-pad,baseline,line)
                     else: c.drawString(x+pad,baseline,line)
                     baseline-=fs*1.22
-            elif e["type"]=="image":
-                raw=image_bytes(e); dx,dy,rw,rh=contain(raw,ew,eh)
-                c.drawImage(ImageReader(io.BytesIO(raw)),x+dx,y+dy,rw,rh,mask="auto")
+            elif e["type"] in ("image",*FIGURE_TYPES):
+                raw=image_bytes(e) if e["type"]=="image" else figure_png(e)
+                band=caption_height(e,eh,sy)
+                dx,dy,rw,rh=contain(raw,ew,max(1,eh-band))
+                c.drawImage(ImageReader(io.BytesIO(raw)),x+dx,y+band+dy,rw,rh,mask="auto")
+                if band:
+                    c.setFillColor(HexColor("#ffffff"));c.rect(x,y,ew,band,stroke=0,fill=1)
+                    fs=min(12*sy,band*.37);c.setFont("StudioSans",fs);c.setFillColor(HexColor("#35314b"))
+                    baseline=y+band-fs-2*sy
+                    for line in wrap(figure_label(e),"StudioSans",fs,max(1,ew-8*sx)):
+                        if baseline<y:break
+                        c.drawString(x+4*sx,baseline,line);baseline-=fs*1.2
             else:
                 c.setFillColor(HexColor(e["fill"])); c.setStrokeColor(HexColor(e["color"])); c.setLineWidth(max(1,sy*2))
                 if e["shape"]=="ellipse": c.ellipse(x,y,x+ew,y+eh,stroke=0,fill=1)
@@ -107,8 +122,35 @@ def render_pptx(doc,title,name,submitted="",url=None,token=None):
                     par.text=line; par.alignment={"left":PP_ALIGN.LEFT,"right":PP_ALIGN.RIGHT,"center":PP_ALIGN.CENTER}[e["align"]]
                     par.font.name="Arial"; par.font.size=Pt(e["size"]*sy*72); par.font.bold=e["bold"]; par.font.color.rgb=rgb(e["color"])
                     par.space_before=Pt(0); par.space_after=Pt(0)
-            elif e["type"]=="image":
-                raw=image_bytes(e); dx,dy,rw,rh=contain(raw,bw,bh); s.shapes.add_picture(io.BytesIO(raw),int(x+dx),int(y+dy),int(rw),int(rh))
+            elif e["type"] in ("image",*FIGURE_TYPES):
+                band=int(caption_height(e,bh,Inches(sy))); usable=max(1,bh-band)
+                if e["type"]=="table":
+                    tbl=s.shapes.add_table(len(e["rows"]),len(e["rows"][0]),x,y,bw,usable).table
+                    for r,row in enumerate(e["rows"]):
+                        for j,val in enumerate(row):
+                            cell=tbl.cell(r,j);cell.text=val;cell.fill.solid();cell.fill.fore_color.rgb=rgb("#51437b" if r==0 else "#f5f3fa");cell.margin_left=cell.margin_right=Pt(3)
+                            for p2 in cell.text_frame.paragraphs:
+                                p2.font.size=Pt(max(6,min(18,usable/12700/max(1,len(e["rows"]))*0.50)));p2.font.bold=(r==0);p2.font.color.rgb=rgb("#ffffff" if r==0 else "#252137")
+                elif e["type"]=="chart":
+                    from pptx.enum.chart import XL_CHART_TYPE
+                    from pptx.chart.data import CategoryChartData, XyChartData
+                    if e["kind"]=="bar":
+                        data=CategoryChartData();data.categories=[str(a) for a,b in e["pairs"]];data.add_series(e["ylabel"],[b for a,b in e["pairs"]]);typ=XL_CHART_TYPE.COLUMN_CLUSTERED
+                    else:
+                        data=XyChartData();series=data.add_series(e["ylabel"])
+                        for a,b in e["pairs"]:series.add_data_point(a,b)
+                        typ=XL_CHART_TYPE.XY_SCATTER_LINES if e["kind"]=="line" else XL_CHART_TYPE.XY_SCATTER
+                    chart=s.shapes.add_chart(typ,x,y,bw,usable,data).chart;chart.has_legend=False
+                    if e["title"]:chart.has_title=True;chart.chart_title.text_frame.text=e["title"]
+                    chart.category_axis.has_title=True;chart.category_axis.axis_title.text_frame.text=e["xlabel"]
+                    chart.value_axis.has_title=True;chart.value_axis.axis_title.text_frame.text=e["ylabel"]
+                else:
+                    raw=image_bytes(e) if e["type"]=="image" else figure_png(e)
+                    dx,dy,rw,rh=contain(raw,bw,usable);s.shapes.add_picture(io.BytesIO(raw),int(x+dx),int(y+dy),int(rw),int(rh))
+                if band:
+                    cap=s.shapes.add_textbox(x,y+usable,bw,band);cap.fill.solid();cap.fill.fore_color.rgb=rgb("#ffffff")
+                    tf=cap.text_frame;tf.margin_top=tf.margin_bottom=Pt(0);tf.margin_left=tf.margin_right=Pt(2);tf.text=figure_label(e);tf.word_wrap=True
+                    for p2 in tf.paragraphs:p2.font.size=Pt(max(5,min(12*sy*72,band/12700*.37)));p2.font.color.rgb=rgb("#35314b")
             else:
                 if e["shape"]=="line":
                     sh=s.shapes.add_connector(MSO_CONNECTOR.STRAIGHT,x,y+bh//2,x+bw,y+bh//2)

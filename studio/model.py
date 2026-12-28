@@ -1,6 +1,7 @@
 """Canonical document schema and untrusted editor validation."""
 import base64, hashlib, io, json, math, re, uuid
 from PIL import Image
+from .figures import FIGURE_TYPES, sanitize
 
 PRESETS = {
     "Widescreen slides (16:9)": (960, 540, 13.333333, 7.5, "slides"),
@@ -73,7 +74,7 @@ def validate(doc):
         if not isinstance(p,dict) or not isinstance(p.get("items"),list) or len(p["items"])>150: raise ValueError("Invalid slide elements")
         q={"id":unique(p.get("id")),"background":color(p.get("background")),"items":[]}
         for el in p["items"]:
-            if not isinstance(el,dict) or el.get("type") not in ("text","image","shape"): raise ValueError("Unsupported element")
+            if not isinstance(el,dict) or el.get("type") not in ("text","image","shape",*FIGURE_TYPES): raise ValueError("Unsupported element")
             t=el["type"]
             ew=number(el.get("w"),8,w,240); eh=number(el.get("h"),8,usable,100)
             e={"id":unique(el.get("id")),"type":t,"w":ew,"h":eh,
@@ -84,7 +85,11 @@ def validate(doc):
                 e.update(text=txt,size=number(el.get("size"),8,160,28),bold=bool(el.get("bold")),
                          color=color(el.get("color"),"#222640"),fill=color(el.get("fill")),transparent=bool(el.get("transparent",True)),
                          align=el.get("align") if el.get("align") in ("left","center","right") else "left")
-            elif t=="image": e["src"]=image_data(el.get("src"))
+            elif t=="image":
+                e["src"]=image_data(el.get("src"))
+                for k,limit in (("caption",220),("source",240),("source_kind",80)):
+                    v=el.get(k,"");e[k]=v.strip()[:limit] if isinstance(v,str) else ""
+            elif t in FIGURE_TYPES: e.update(sanitize(el))
             else: e.update(shape=el.get("shape") if el.get("shape") in ("rectangle","ellipse","line") else "rectangle",
                            fill=color(el.get("fill"),"#dcd6ed"),color=color(el.get("color"),"#393255"))
             q["items"].append(e)

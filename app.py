@@ -1,11 +1,13 @@
-import os, hmac, json, time, re
+import os, hmac, json, time, re, io, csv, base64, copy
 from pathlib import Path
 from urllib.parse import urlsplit
 import streamlit as st
 import streamlit.components.v1 as components
-from studio.model import PRESETS, new_document, stats, digest, uid
+from studio.model import PRESETS, new_document, stats, digest, uid, canonical, footer_h
 from studio.store import Store
 from studio.exports import render_pdf, render_pptx
+from studio.integrity import policy, policy_sha, rect, area, intersection
+from studio.figures import FIGURE_TYPES, editor_doc, read_data, sanitize, figure_png
 
 st.set_page_config(page_title="Presentation Studio",page_icon="✦",layout="wide",initial_sidebar_state="collapsed")
 st.markdown("""<style>
@@ -77,6 +79,12 @@ def verify_page(token):
             st.write("**Record:**",rec["token"][:12])
             st.caption(f"Saved project version {rec['version']} · SHA-256 fingerprint")
             st.code(rec["pdf_sha"],language=None)
+            integrity=rec.get("integrity")
+            if integrity:
+                st.success("Passed the configured integrity checks at submission.")
+                st.write("**Assignment:**",integrity["assignment"])
+                st.caption(("Flagged content reviewed by instructor. " if integrity["approved"] else "")+("OCR text screening enabled." if integrity["ocr_enabled"] else "OCR screening was disabled for this assignment.")+" This is not proof of AI-free work or authorship.")
+            else:st.info("Legacy certification: document fingerprint verified; no integrity-check record was created.")
             st.divider()
             st.subheader("Check a PDF against this record")
             st.write("Upload the exact PDF you received. This checks its bytes against the stored certified PDF; a QR code alone cannot prove that a printed or edited document is unchanged.")
@@ -132,9 +140,62 @@ def pdf_preview(pdf, key):
             st.image(pix.tobytes("png"),use_container_width=True)
     except Exception:
         st.info("Use the PDF download to inspect all pages.")
+def integrity_report(report,doc=None,instructor=False):
+    a,b,c=st.columns(3)
+    a.metric("Readable native words",report["native_words"])
+    b.metric("Peak external-image coverage",f"{max((p['coverage_pct'] for p in report['pages']),default=0):.1f}%")
+    c.metric("OCR words in images",report["ocr_words"] if report["ocr_words"] is not None else "Off")
+    if report["hard"]:
+        st.error("Submission blocked — fix these requirements:")
+        for x in report["hard"]:st.write("• "+x)
+    if report["flags"]:
+        st.warning("Content flagged for inspection. Flags do not establish AI use.")
+        for x in report["flags"]:st.write("• "+x)
+    review=report.get("review")
+    if review:
+        st.info(f"Review: {review['status'].title()}"+(" — "+review["note"] if review["note"] else ""))
+    if report["passed"]:st.success("All configured submission checks are satisfied.")
+    elif report.get("needs_review") and not report["hard"]:st.info("Instructor approval is required for the exact saved content and current rules.")
+    st.dataframe([{"Page":p["page"],"Readable words":p["native_words"],"External images":p["external_images"],"Image coverage (%)":p["coverage_pct"],"OCR words":p["ocr_words"],"Estimated native word share (%)":p["native_share_pct"]} for p in report["pages"]],hide_index=True,use_container_width=True)
+    if report["images"]:
+        with st.expander("Image screening details",expanded=instructor):
+            for im in report["images"]:
+                cols=st.columns([1,3])
+                if instructor and doc:
+                    e=next((e for pg in doc["pages"] for e in pg["items"] if e["id"]==im["id"]),None)
+                    if e:cols[0].image(base64.b64decode(e["src"].split(",",1)[1]),use_container_width=True)
+                with cols[1] if instructor and doc else st.container():
+                    st.write(f"**Page {im['page']}, image {im['image']}** — {im['coverage']}% coverage")
+                    st.write("Caption:",im["caption"] or "Missing")
+                    st.write("Source:",im["source_kind"],im["source"])
+                    if "ocr" in im:st.caption(f"OCR: {im['ocr']['status']}; {im['ocr']['words']} words")
+                    for flag in im["flags"]:st.warning(flag)
+    st.caption("Word counts and coverage are estimates; OCR may miss text or flag legitimate figures. Neither proves who wrote the content.")
+
+def rule_fields(default):
+    a,b,c=st.columns(3)
+    out={}
+    out["max_image_pct"]=a.slider("Max individual image coverage (%)",5,90,default["max_image_pct"])
+    out["max_total_image_pct"]=b.slider("Max combined image coverage (%)",5,95,default["max_total_image_pct"])
+    out["max_images"]=c.number_input("Max external images per project",1,40,default["max_images"])
+    out["min_slide_words"]=a.number_input("Minimum readable words per slide",0,150,default["min_slide_words"])
+    out["min_poster_words"]=b.number_input("Minimum readable words per poster",0,500,default["min_poster_words"])
+    out["min_native_share"]=c.slider("Flag native word share below (%)",0,100,default["min_native_share"])
+    out["ocr_enabled"]=a.checkbox("Enable OCR text screening",value=default["ocr_enabled"])
+    out["require_review"]=b.checkbox("Require instructor approval of flags",value=default["require_review"])
+    out["require_caption"]=c.checkbox("Require figure captions",value=default["require_caption"])
+    out["require_source"]=a.checkbox("Require source details",value=default["require_source"])
+    out["ocr_word_limit"]=b.number_input("Flag image when OCR words reach",5,300,default["ocr_word_limit"])
+    out["ocr_page_word_limit"]=c.number_input("Flag page when image OCR words reach",5,1000,default["ocr_page_word_limit"])
+    return policy(out)
+
 def show_submission(rec,instructor=False):
     st.success("Certified submission • "+rec["submitted"])
     st.write(f"**{rec['title']}** · {rec['name']}")
+    if rec.get("integrity"):
+        with st.expander("Saved integrity report"):
+            integrity_report(rec["integrity"],rec["doc"],instructor)
+    else:st.info("This legacy submission predates the integrity checks.")
     col1,col2=st.columns([3,1])
     with col1:
         st.download_button("Download certified PDF",rec["pdf"],file_name=clean_filename(rec["title"])+"_certified.pdf",mime="application/pdf",type="primary",use_container_width=True)
@@ -159,7 +220,47 @@ def instructor():
     p=db.projects(); students=db.students()
     a,b,c,d=st.columns(4)
     a.metric("Students",len(students));b.metric("Projects",len(p));c.metric("Drafts",sum(x["status"]=="draft" for x in p));d.metric("Certified",sum(x["status"]=="submitted" for x in p))
-    tabs=st.tabs(["Projects","Student access"])
+    tabs=st.tabs(["Projects","Student access","Assignment rules","Review queue"])
+    with tabs[2]:
+        st.subheader("Integrity policies")
+        st.caption("Rules apply to all drafts linked to the assignment. Changing a rule invalidates previous approvals; certified records are unchanged.")
+        assignments=db.assignments()
+        sel=st.selectbox("Assignment",["__new__"]+[r["id"] for r in assignments],format_func=lambda k:"Create a new assignment" if k=="__new__" else next(a["title"]+" · "+(a["course"] or "All courses") for a in assignments if a["id"]==k),index=1)
+        selected=next((r for r in assignments if r["id"]==sel),None)
+        with st.form("policy_"+sel):
+            if selected is None:
+                title=st.text_input("Assignment title",max_chars=120)
+                course=st.text_input("Course / section (exact match; blank = all courses)",max_chars=120)
+            rules=rule_fields(selected["rules"] if selected else policy())
+            apply=st.form_submit_button("Save integrity rules",type="primary")
+        if apply:
+            if selected:db.update_assignment(sel,rules)
+            elif title.strip():db.create_assignment(title,course,rules)
+            else:st.error("Enter an assignment title.");st.stop()
+            st.success("Rules saved.");st.rerun()
+        st.caption("Copy/cut/paste remains disabled in the editor. If OCR is enabled but unavailable, review is required even when the flag-approval option is off.")
+    with tabs[3]:
+        st.subheader("Flagged submission review")
+        requests=db.review_queue()
+        st.metric("Pending requests",sum(r["status"]=="pending" for r in requests))
+        if not requests:st.info("Requests appear when a student submits flagged content for review.")
+        else:
+            st.dataframe([{"Student":r["name"],"Project":r["title"],"Course":r["course"],"Review":r["status"],"Requested (UTC)":r["requested"],"Note":r["note"]} for r in requests],hide_index=True,use_container_width=True)
+            rid=st.selectbox("Open review request",[r["id"] for r in requests],format_func=lambda k:next(f"{r['name']} — {r['title']} — {r['status']} ({r['requested']})" for r in requests if r["id"]==k))
+            r=next(r for r in requests if r["id"]==rid);pr=db.project(r["project_id"])
+            with st.spinner("Checking current content…"):report=db.check_integrity(pr["id"])
+            stale=report["doc_sha"]!=r["doc_sha"] or report["policy_sha"]!=r["policy_sha"]
+            if stale:st.warning("This request is stale. The student must request review of the current content and rules.")
+            elif r["status"]=="pending" and pr["status"]=="draft":
+                integrity_report(report,pr["doc"],True)
+                pdf_preview(render_pdf(pr["doc"],pr["title"],pr["name"]),"review_queue_"+rid)
+                with st.form("decision_"+rid):
+                    note=st.text_area("Review note (required)",max_chars=1000)
+                    a,b=st.columns(2);approve=a.form_submit_button("Approve flagged content",type="primary",disabled=bool(report["hard"]));reject=b.form_submit_button("Request revision")
+                if approve or reject:
+                    try:db.decide_review(rid,"approved" if approve else "rejected",note);st.rerun()
+                    except ValueError as ex:st.error(str(ex))
+            else:st.info("Decision: "+r["status"]+" — "+r["note"])
     with tabs[1]:
         st.subheader("Create student access")
         with st.form("add_student",clear_on_submit=True):
@@ -184,14 +285,16 @@ def instructor():
     with tabs[0]:
         if not p: st.info("Student projects will appear here."); return
         courses=["All courses"]+sorted(set(x["course"] for x in p if x["course"]))
-        f1,f2=st.columns(2)
+        f1,f2,f3=st.columns(3)
         course=f1.selectbox("Course",courses)
         status=f2.selectbox("Status",["All","Draft","Submitted"])
-        visible=[x for x in p if (course=="All courses" or x["course"]==course) and (status=="All" or x["status"]==status.lower())]
+        options=["All assignments"]+sorted(set(x["assignment_title"] for x in p))
+        assignment_filter=f3.selectbox("Assignment filter",options)
+        visible=[x for x in p if (course=="All courses" or x["course"]==course) and (status=="All" or x["status"]==status.lower()) and (assignment_filter=="All assignments" or x["assignment_title"]==assignment_filter)]
         if not visible: st.info("No matching projects."); return
-        st.dataframe([{"Student":x["name"],"Title":x["title"],"Course":x["course"],"Status":x["status"],"Last saved (UTC)":x["updated"]} for x in visible],hide_index=True,use_container_width=True)
+        st.dataframe([{"Student":x["name"],"Title":x["title"],"Course":x["course"],"Assignment":x["assignment_title"],"Status":x["status"],"Last saved (UTC)":x["updated"]} for x in visible],hide_index=True,use_container_width=True)
         pid=st.selectbox("Review project",[x["id"] for x in visible],format_func=lambda k:next(f"{x['name']} — {x['title']} ({x['status']})" for x in visible if x["id"]==k))
-        pr=db.project(pid); activity=db.events(pid); n=stats(pr["doc"])
+        pr=db.project(pid); activity=db.events(pid); n=stats(pr["doc"]);st.caption("Assignment: "+db.project_assignment(pid)["title"])
         blocked=sum(json.loads(e["detail"]).get("blocked_clipboard",0) for e in activity if e["kind"]=="saved")
         m1,m2,m3,m4=st.columns(4);m1.metric("Pages",n["slides"]);m2.metric("Elements",n["elements"]);m3.metric("Save events",sum(e["kind"]=="saved" for e in activity));m4.metric("Blocked clipboard",blocked)
         st.caption("Client-reported clipboard attempts and server save events are indicators only, not proof of original authorship. No keystrokes are recorded.")
@@ -200,6 +303,12 @@ def instructor():
         if pr["status"]=="submitted":
             rec=db.submission(pid=pid,include_pdf=True);show_submission(rec,True)
         else:
+            if st.button("Run integrity check",key="check_"+pid):
+                with st.spinner("Screening external images…"):st.session_state["integrity_cache_"+pid]=db.check_integrity(pid)
+            if "integrity_cache_"+pid in st.session_state:
+                report=st.session_state["integrity_cache_"+pid]
+                if report["doc_sha"]==digest(canonical(pr["doc"]).encode()) and report["policy_sha"]==policy_sha(db.project_assignment(pid)["rules"]):
+                    integrity_report(report,pr["doc"],True)
             pdf=render_pdf(pr["doc"],pr["title"],pr["name"])
             st.download_button("Download draft PDF",pdf,file_name=clean_filename(pr["title"])+"_draft.pdf",mime="application/pdf")
             pdf_preview(pdf,"instructor_draft_"+pid)
@@ -214,7 +323,9 @@ route=st.session_state.get("route","home")
 if route=="home":
     header(f"Welcome, {student['name']}",student["course"] or "Student workspace")
     st.subheader("Create a project")
+    assignments=db.assignments(student["course"])
     with st.form("create"):
+        assignment=st.selectbox("Assignment",[a["id"] for a in assignments],format_func=lambda sel:next(a["title"] for a in assignments if a["id"]==sel))
         title=st.text_input("Project title",max_chars=150)
         a,b=st.columns(2)
         preset=a.selectbox("Document format",list(PRESETS))
@@ -222,7 +333,7 @@ if route=="home":
         make=st.form_submit_button("Create project",type="primary")
     if make:
         if not title.strip(): st.error("Enter a title.")
-        else: reroute("edit",db.new_project(sid,title,new_document(preset,title,template)))
+        else: reroute("edit",db.new_project(sid,title,new_document(preset,title,template),assignment))
     st.subheader("Your projects")
     projects=db.projects(sid)
     if not projects: st.info("Create your first slide deck or research poster.")
@@ -231,7 +342,7 @@ if route=="home":
             a,b=st.columns([5,1])
             with a:
                 st.text(pr["title"])
-                st.caption(f"{pr['status'].title()} · Version {pr['version']} · Updated {pr['updated'][:10]}")
+                st.caption(f"{pr['assignment_title']} · {pr['status'].title()} · Version {pr['version']} · Updated {pr['updated'][:10]}")
             with b:
                 if st.button("Open" if pr["status"]=="draft" else "View PDF",key=pr["id"],use_container_width=True): reroute("edit" if pr["status"]=="draft" else "submitted",pr["id"])
     st.stop()
@@ -248,21 +359,90 @@ if route=="submitted":
     else:st.error("The certified record could not be retrieved.")
 elif route=="review":
     st.subheader("Review your saved submission")
-    st.warning("Submission locks this project and generates a certified PDF with a QR code on every page. The record displays your name, course, title and timestamp to anyone with the verification link.")
+    st.warning("Submission locks this project and generates a certified PDF with a QR code on every page. Verification displays your name, course, title and timestamp.")
+    with st.spinner("Running integrity checks on your saved document…"):report=db.check_integrity(pid,sid)
+    st.subheader("Integrity check")
+    st.caption("Assignment: "+report["assignment"])
+    integrity_report(report)
+    if report["needs_review"] and not report["hard"] and not report["approved"] and not report.get("review"):
+        if st.button("Request instructor review",type="primary"):
+            try:db.request_review(pid,sid,pr["version"]);st.rerun()
+            except ValueError as ex:st.error(str(ex))
+    if report.get("review") and report["review"]["status"]=="pending":st.info("Your instructor can review this version. Return here after approval.")
+    if report.get("review") and report["review"]["status"]=="rejected":st.warning("Revise your document before requesting another review.")
     pdf=render_pdf(pr["doc"],pr["title"],pr["name"])
-    st.download_button("Download review PDF (uncertified)",pdf,file_name=clean_filename(pr["title"])+"_draft.pdf",mime="application/pdf")
+    st.caption("Preview only. Students can download a PDF only after the server certifies the submission.")
     pdf_preview(pdf,"review_"+pid)
     agreed=st.checkbox("I reviewed the PDF and confirm this is the version I want to submit.")
     a,b=st.columns(2)
     if a.button("Return to editor",use_container_width=True):reroute("edit",pid)
-    if b.button("Certify and lock submission",type="primary",disabled=not agreed,use_container_width=True):
+    if b.button("Certify and lock submission",type="primary",disabled=not agreed or not report["passed"],use_container_width=True):
         try: db.submit(pid,sid,pr["version"],base_url,render_pdf);reroute("submitted",pid)
         except ValueError as e:st.error(str(e))
         except Exception:st.error("Could not finalize the submission. Try again or contact your instructor.")
+elif route=="builder":
+    st.subheader("Scientific figure builder")
+    st.caption("Create a chart or table from data, or draw chemistry from a SMILES representation. No imported picture is used for these figures.")
+    if st.button("Return to editor"):reroute("edit",pid)
+    doc=copy.deepcopy(pr["doc"]);page=next((p for p in doc["pages"] if p["id"]==st.session_state.get("builder_page")),doc["pages"][0])
+    existing=next((e for e in page["items"] if e["id"]==st.session_state.get("builder_selected") and e["type"] in FIGURE_TYPES),None)
+    types=["table","chart","molecule"]
+    typ=st.selectbox("Figure type",types,index=types.index(existing["type"]) if existing else 0,format_func=lambda k:{"table":"Table","chart":"Data plot","molecule":"Chemical structure / reaction"}[k])
+    old=existing if existing and existing["type"]==typ else {}
+    spec={"type":typ}
+    if typ in ("table","chart"):
+        default_rows=old.get("rows") if typ=="table" else [[old.get("xlabel","Wavelength (nm)"),old.get("ylabel","Absorbance")]]+old.get("pairs",[]) if old else None
+        if not default_rows:default_rows=[["Wavelength (nm)","Absorbance"],[400,.15],[450,.42],[500,.80],[550,.36],[600,.12]]
+        buff=io.StringIO();csv.writer(buff).writerows(default_rows)
+        f=st.file_uploader("Import CSV or Excel (first worksheet)",type=["csv","xlsx"],key="builder_file_"+typ)
+        manual=st.text_area("Or enter comma-separated data with a header row",value=buff.getvalue().strip(),height=180,key="manual_"+typ+"_"+(existing["id"] if existing else "new"))
+        try:rows=read_data(f.getvalue(),f.name) if f else read_data(manual.encode(),"manual.csv")
+        except Exception as ex:st.error("Unable to read data: "+str(ex)[:150]);st.stop()
+        st.dataframe(rows[:13],hide_index=True,use_container_width=True)
+        if typ=="table":
+            if len(rows)>13 or len(rows[0])>8:st.warning("Table supports the first 12 data rows and 8 columns. Reduce the input to include all intended values.")
+            spec["rows"]=[r[:8] for r in rows[:13]]
+        else:
+            options=list(range(len(rows[0])))
+            if len(options)<2:st.error("A chart needs at least two columns.");st.stop()
+            a,b=st.columns(2)
+            xidx=a.selectbox("X column",options,format_func=lambda v:rows[0][v])
+            yidx=b.selectbox("Y column",options,index=1,format_func=lambda v:rows[0][v])
+            kinds=["scatter","line","bar"]
+            spec["kind"]=st.selectbox("Chart style",kinds,index=kinds.index(old.get("kind","scatter")))
+            spec["xlabel"]=a.text_input("X-axis label",value=rows[0][xidx],max_chars=80)
+            spec["ylabel"]=b.text_input("Y-axis label",value=rows[0][yidx],max_chars=80)
+            spec["title"]=st.text_input("Chart title",value=old.get("title",""),max_chars=120)
+            spec["pairs"]=[[r[xidx],r[yidx]] for r in rows[1:] if r[xidx]!="" and r[yidx]!=""]
+    else:
+        st.caption("Use a molecular SMILES, e.g. CCO, or an atom-consistent reaction SMILES such as CC=O>>CCO.")
+        spec["smiles"]=st.text_input("SMILES / reaction SMILES",value=old.get("smiles","CCO"),max_chars=350)
+    spec["caption"]=st.text_input("Figure caption",value=old.get("caption",""),max_chars=220)
+    spec["source"]=st.text_input("Data or structure source",value=old.get("source",""),max_chars=240)
+    try:
+        spec.update(sanitize(spec));st.image(figure_png(spec),width=520)
+    except Exception as ex:st.warning("Figure cannot be rendered yet: "+str(ex)[:140]);st.stop()
+    if st.button("Update figure" if existing else "Add figure to page",type="primary"):
+        w,h,_,_,_=PRESETS[doc["preset"]]
+        if existing:
+            spec.update({k:existing[k] for k in ("id","x","y","w","h")});page["items"][page["items"].index(existing)]=spec
+        else:
+            ew,eh=min(w*.55,520),min(h*.52,325)
+            usable=h-footer_h(h)
+            xs=list(range(15,max(16,int(w-ew)-14),24))+[max(0,w-ew-15)]
+            ys=list(range(15,max(16,int(usable-eh)-14),24))+[max(0,usable-eh-15)]
+            # Prefer empty space so adding a figure does not obscure existing narrative text.
+            def cost(pos):
+                x,y=pos;r=(x,y,x+ew,y+eh)
+                return (sum(area(intersection(r,rect(e))) for e in page["items"] if e["type"]!="shape"),y,x)
+            x,y=min(((x,y) for y in ys for x in xs),key=cost)
+            spec.update(id=uid(),x=x,y=y,w=ew,h=eh);page["items"].append(spec)
+        try:db.save(pid,sid,pr["version"],doc);reroute("edit",pid)
+        except ValueError as ex:st.error(str(ex))
 else:
     w,h,iw,ih,kind=PRESETS[pr["doc"]["preset"]]
     ack=st.session_state.get("ack",{})
-    value=editor(project_id=pid,doc=pr["doc"],version=pr["version"],dims={"w":w,"h":h,"iw":iw,"ih":ih,"kind":kind},ack_nonce=ack.get("nonce"),error=ack.get("error"),key="editor_"+pid+"_"+st.session_state.get("editor_instance","initial"),default=None)
+    value=editor(project_id=pid,doc=editor_doc(pr["doc"]),version=pr["version"],dims={"w":w,"h":h,"iw":iw,"ih":ih,"kind":kind},ack_nonce=ack.get("nonce"),error=ack.get("error"),key="editor_"+pid+"_"+st.session_state.get("editor_instance","initial"),default=None)
     if isinstance(value,dict) and value.get("project_id")==pid and isinstance(value.get("nonce"),str) and value["nonce"]!=ack.get("nonce"):
         nonce=value["nonce"]
         try:
@@ -270,9 +450,13 @@ else:
             st.session_state.ack={"nonce":nonce}
             if value.get("action")=="review":
                 st.session_state.route="review";st.rerun()
+            if value.get("action")=="builder":
+                st.session_state.builder_page=value.get("page_id")
+                st.session_state.builder_selected=value.get("selected_id")
+                st.session_state.route="builder";st.rerun()
             st.rerun()
         except ValueError as e:
             st.session_state.ack={"nonce":nonce,"error":str(e)[:180]};st.rerun()
         except Exception:
             st.session_state.ack={"nonce":nonce,"error":"Save failed. Check your connection or reduce the project size."};st.rerun()
-    st.caption("Clipboard restrictions apply within the authoring canvas. Images can be uploaded. Saves are recorded periodically; use Review & submit when finished.")
+    st.caption("Clipboard restrictions apply within the authoring canvas. External images require source details and captions under default integrity rules. Use + Data / molecule for scientific figures; Review & submit runs server-side integrity checks.")

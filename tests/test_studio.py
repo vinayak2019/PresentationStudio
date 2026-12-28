@@ -3,7 +3,7 @@ import tempfile, unittest, io
 from pathlib import Path
 import fitz
 from pptx import Presentation
-from studio.model import PRESETS, new_document, validate, digest
+from studio.model import PRESETS, new_document, validate, digest, text_box
 from studio.store import Store
 from studio.exports import render_pdf, render_pptx
 
@@ -28,14 +28,16 @@ class StudioTests(unittest.TestCase):
     def test_all_sizes_and_certification(self):
         for preset,(w,h,iw,ih,kind) in PRESETS.items():
             with self.subTest(preset=preset):
-                doc=validate(new_document(preset,"Chemistry","Research layout"))
+                doc=new_document(preset,"Chemistry","Blank")
+                doc["pages"][0]["items"]=[text_box(25,25,w-50,h-130,("The experimental method measures the relationship between observed physical properties and molecular structure. The results reveal systematic differences between samples and suggest further investigation. ")*4,20)]
+                doc=validate(doc)
                 pid=self.store.new_project(self.sid,"Chemistry",doc)
                 version=self.store.save(pid,self.sid,0,doc,3)
                 self.assertEqual(version,1)
                 with self.assertRaises(ValueError):self.store.save(pid,self.sid,0,doc)
                 token=self.store.submit(pid,self.sid,version,"https://studio.example",render_pdf)
                 rec=self.store.submission(token=token,include_pdf=True)
-                public=self.store.submission(token=token);self.assertNotIn("pdf",public)
+                public=self.store.submission(token=token);self.assertNotIn("pdf",public);self.assertEqual(public["integrity"]["status"],"passed")
                 self.assertEqual(rec["pdf_sha"],digest(rec["pdf"]))
                 self.assertNotEqual(rec["pdf_sha"],digest(rec["pdf"]+b"tampering"))
                 with fitz.open(stream=rec["pdf"],filetype="pdf") as pdf:

@@ -55,7 +55,7 @@ Then run `streamlit run app.py`. This explicit local-only mode uses a SQLite fil
 2. Create a project: widescreen or standard slides, a landscape/portrait 48 × 36 / 36 × 48 in research poster, or a 36 × 24 in poster. Choose Blank or Research layout.
 3. Insert text boxes, rectangles, circles, line shapes and images (PNG/JPEG). Write directly in the inspector, drag elements, resize using the corner handle, set colors and text alignment, change backgrounds and reorder layers. Slides can be added, duplicated, moved and deleted; a poster is one page.
 4. Use Undo/Redo and Present to rehearse. Click Save before leaving the workspace; drafts also auto-save after changes. The design reserves a footer for certification; keep content above it.
-5. Click **Review & submit**. The server saves the latest canvas and renders a draft PDF. Inspect all pages in the preview (or download the draft). Fonts and wrapping can differ a little from the live canvas; the PDF preview is authoritative.
+5. Click **Review & submit**. The server saves the latest canvas and renders a draft PDF. Inspect all pages in the preview. Fonts and wrapping can differ a little from the live canvas; the PDF preview is authoritative.
 6. Confirm and submit. The app locks that project and stores the exact certified PDF, canonical editable document, version and certification metadata. The official PDF has a QR code on each page and may be downloaded by its owner and instructor.
 
 ### Verification
@@ -71,7 +71,7 @@ To verify the exact digital submission, upload the PDF at the verification page.
 - Submissions are immutable **through the app**; database administrators retain control over the database. There is no cryptographic digital-signature authority. QR verification checks the app's record and optionally the exact file bytes. It does not independently authenticate the person who used an access code.
 - The QR page is reachable by anyone with the unguessable link. The student is warned before submitting that display name, course, title, and timestamp become visible via that link. Consider using institutional IDs or pseudonyms instead of full student names and review FERPA/institutional privacy requirements before deployment. Do not upload private or regulated data to an unapproved installation.
 - This version uses simple code authentication, not institutional SSO or roles beyond instructor/student. For campus production, consider SSO, server-side rate limiting, account revocation, encrypted backups and retention policies.
-- The editor supports up to 30 slides, 150 elements per page and a 16 MB serialized document. It supports text boxes, shapes and images; complex native tables, charts, animations, video, speaker notes and collaborative co-editing are not yet implemented. The verified artifact is a static PDF. The editable PPTX derivative is instructor-only and does not have an authenticity guarantee.
+- The editor supports up to 30 slides, 150 elements per page and a 16 MB serialized document. It supports text boxes, shapes, images, data-based tables and charts, and chemical drawings; animations, video, speaker notes and collaborative co-editing are not yet implemented. The verified artifact is a static PDF. The editable PPTX derivative is instructor-only and does not have an authenticity guarantee.
 - No external APIs or AI subscriptions are needed.
 
 ## Tests
@@ -81,3 +81,51 @@ python -m unittest discover -s tests -v
 ```
 
 Tests cover every physical page preset, access-code isolation, reset, optimistic draft version checks, final submission locks, verified PDF fingerprints, embedded QR URL, and editable PPTX construction. PostgreSQL connection requires your actual Neon database; local tests use SQLite. Also complete a browser acceptance test after deployment: create student, open editor, type, attempt to paste, upload a PNG, add a slide, save, review, certify, scan QR on another device, and upload the downloaded PDF; a modified copy should fail.
+
+## Version 2 — integrity controls and scientific figures
+
+### Updating an existing deployment
+Replace the application files with this release, including the **new `packages.txt`**, and reboot the Streamlit Community Cloud app so its dependency/install step runs. Community Cloud installs the Debian Tesseract executable and English language pack from that file; the Python packages include RDKit, matplotlib and openpyxl. If you run locally, install the system Tesseract executable (with English OCR data) and ensure it is on PATH, in addition to installing the Python requirements. OCR uses the local executable, not an account/API or generative AI. If OCR is enabled but fails or exceeds its processing budget, the document requires human approval; failure never silently passes.
+
+Reuse the existing DATABASE_URL, instructor password and deployed URL. The release automatically creates four additional `ps_*` tables for assignments, assignment links, review requests, and frozen integrity reports. No existing rows or previous certified PDFs are rewritten. Existing drafts without an assignment use General project rules; previously certified records remain verifiable and are labeled as legacy, without claiming they passed the new checks. Back up the database before deploying. No production Neon connection has been used for testing.
+
+### Instructor: Assignment rules
+Under **Assignment rules**, edit General project or create course-specific assignments. A blank course means any course. The course string must match the student's course exactly. When an instructor-created assignment applies to a student, new projects must choose an applicable assignment instead of the General fallback. Existing projects retain their assignment. Changing policy settings applies to linked drafts, invalidates approvals tied to different rule contents, and does not change submitted records.
+
+Default policy (configurable, not universal or evidentiary thresholds):
+
+| Rule | Default |
+|---|---|
+| Maximum individual external-image bounding-box coverage per page | 45% |
+| Maximum combined union coverage of external-image bounding boxes | 55% |
+| Max external images per project | 30 |
+| Readable native words per slide | 6 |
+| Readable native words per poster | 60 |
+| Flag native word share below | 50% estimated native/(native + OCR words) |
+| Flag OCR words in one external image | 45 (additional character/line heuristics also apply) |
+| Flag total OCR words across a page | 75 |
+| Image source type + details and figure captions | Required |
+| OCR screening and instructor approval of flagged content | Enabled |
+
+Coverage is measured on the useful design area (verification footer excluded). All external-image bounding boxes are considered, including images behind other objects; overlapping boxes use union area. The editor does not allow image backgrounds. Native word counts approximate readable PDF lines, exclude tiny/low-contrast/obscured/duplicate/template-placeholder text, and do not include captions or text embedded in data figures. These estimates may undercount legitimate content or overcount cleverly manipulated content; title or figure-only slides may need a lower minimum. Scientific figures built from validated data/SMILES are not counted as external images. Required source details are self-reported rather than independently validated.
+
+### Instructor: review queue
+Oversized/combined image coverage, missing required provenance/caption, and insufficient readable native text **block** certification and cannot be overridden by approving a flag. Text-heavy OCR results, low native share, declared AI-assisted sources, OCR failure, and page-level OCR text accumulation are flags. When review is required, the student can request it only after resolving the hard blocking rules. The instructor can inspect the actual saved draft, image previews, captions, sources and screening metrics, then approve or request revision with a note. The approval applies only to the exact document content hash and exact policy hash; modifications require a new review unless restored to those exact inputs. Rejected requests require changed content or policy before resubmission. Stale requests are marked when opened; they cannot be approved. Server submission re-evaluates the saved document and checks current rule/approval hashes while atomically creating the PDF and permanent record.
+
+### Student: scientific figure builder
+Use **+ Data / molecule** in the canvas. The latest draft is saved before entering the builder. Choose one of:
+- Table from manual CSV-formatted data or an uploaded CSV/XLSX (first worksheet; up to 8 columns, 12 data rows plus header per table; excess rows/columns are explicitly indicated and truncated).
+- Scatter, line, or bar plot from numeric values; choose X/Y columns and axis labels. Up to 1,000 points or 30 bars. CSV/XLSX files are limited to 2 MB, 1,000 data rows, 16 columns and short cell values.
+- RDKit-generated structure from SMILES, or reaction scheme from reaction SMILES (e.g., `CC=O>>CCO`; depiction only, not validation of reaction chemistry). Molecules/reactions are not reconstructed from arbitrary uploaded images.
+
+Type a caption and specific source. Select an existing scientific figure then **Edit data / structure** to update its source data; otherwise insert a new figure. All data/SMILES is stored as validated structured content. Server-generated previews are ignored if a client tries to replace them, and the PDF renderer regenerates figures from source values. Charts and tables are rendered at high resolution in the official PDF; the instructor's PPTX derivative uses editable chart/table objects. Chemical drawings are picture objects in the PPTX derivative. Images uploaded normally are instead screened as external images. Data imports are deliberately allowed, and paste is disabled in the canvas but not in Streamlit data entry controls (data builder content is bounded and does not count as native narrative text).
+
+The review PDF is preview-only for students. A student can download only the certified PDF after checks and any required review. Instructor draft downloads are labeled uncertified. Screenshots and other client-side capture or transcription cannot be prevented.
+
+### Verification and interpretation
+The public QR page checks the exact PDF fingerprint and now states whether an integrity record existed and passed the applicable rules at certification. It shows assignment and whether flagged content was approved / OCR was enabled, not individual flags, image sources or internal review notes. The private instructor report includes the exact saved rules, screening status, review note and per-page estimates. The report remains unchanged if assignment rules change later.
+
+The screening detects layout and text features, **not AI provenance**. Legitimate scientific figures may be flagged and AI-assisted ones may go unflagged; use human review and course disclosure policies rather than automatic misconduct judgments. English OCR can miss non-English text and stylized text. Clipboard controls and save counts remain indicators, not proof of authorship. Students can still manually transcribe or work outside the system, and no software can prevent a screenshot.
+
+### Verification tests
+Run `python -m unittest discover -s tests -v` from the app directory after installing dependencies and Tesseract. Version 2 includes tests of oversize/tiled-image blocking, invisible native text, source/caption rules, actual OCR on a text-heavy image, legitimate image screening, OCR failure, assignment visibility, exact-content and policy-bound review, immutable certification records, CSV/Excel, RDKit, and PDF/PPTX export. Streamlit AppTest exercised login, the scientific builder, review/certification, instructor approval, and public verification with SQLite. Full interactive browser acceptance and live Neon/Community Cloud deployment are still required.
